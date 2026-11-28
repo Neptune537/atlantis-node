@@ -7,11 +7,15 @@
 
 use atlantis_protocol::AtlantisAsset;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 use uuid::Uuid;
 
 pub mod privacy_pool;
+/// Opt-in integer, asset-isolated staging engine. Legacy databases are not auto-migrated.
+pub mod v2;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod durable;
 pub use privacy_pool::{AtlantisPrivacyPool, PrivacyDepositNote, PrivacyPoolError, PrivacyPoolManager, ZkWithdrawProof};
 
 #[derive(Debug, Error)]
@@ -22,6 +26,8 @@ pub enum LedgerError {
     AccountNotFound(Uuid),
     #[error("Escrow vault not found or already settled: {0}")]
     InvalidEscrowState(Uuid),
+    #[error("Invalid transfer or deposit amount {0}: must be finite and positive")]
+    InvalidAmount(f64),
     #[error("Audit invariant violated: debits and credits do not balance")]
     AuditInvariantViolation,
     #[error("Database error: {0}")]
@@ -40,6 +46,7 @@ pub enum LedgerTxType {
     EventSplitPayout,
     MiniAppDeveloperShare,
     Withdrawal,
+    Burn,
 }
 
 /// Immutable double-entry ledger record.
@@ -82,18 +89,22 @@ pub struct TideLedgerEngine {
     pub transactions: Vec<LedgerTransaction>,
     pub escrows: HashMap<Uuid, CoralEscrowVault>,
     pub coral_vault_holding_account: Uuid,
+    pub burn_sink_account: Uuid,
 }
 
 impl TideLedgerEngine {
     pub fn new() -> Self {
         let holding_id = Uuid::new_v4();
+        let burn_id = Uuid::new_v4();
         let mut balances = HashMap::new();
         balances.insert(holding_id, 0.0);
+        balances.insert(burn_id, 0.0);
         Self {
             balances,
             transactions: Vec::new(),
             escrows: HashMap::new(),
             coral_vault_holding_account: holding_id,
+            burn_sink_account: burn_id,
         }
     }
 
@@ -113,10 +124,24 @@ impl TideLedgerEngine {
         amount: f64,
         timestamp: u64,
     ) -> Result<LedgerTransaction, LedgerError> {
+        if !amount.is_finite() || amount <= 0.0 {
+            return Err(LedgerError::InvalidAmount(amount));
+        }
+        if debit_account == credit_account {
+            return Err(LedgerError::AuditInvariantViolation);
+        }
         let sender_bal = *self
             .balances
             .get(&debit_account)
             .ok_or(LedgerError::AccountNotFound(debit_account))?;
+
+        let recipient_bal = self.balances.get(&credit_account).copied().unwrap_or(0.0);
+        if !sender_bal.is_finite() || sender_bal < 0.0
+            || !recipient_bal.is_finite() || recipient_bal < 0.0
+            || !(recipient_bal + amount).is_finite()
+        {
+            return Err(LedgerError::AuditInvariantViolation);
+        }
 
         if sender_bal < amount {
             return Err(LedgerError::InsufficientFunds(debit_account, sender_bal, amount));
@@ -160,6 +185,16 @@ impl TideLedgerEngine {
                 amount REAL NOT NULL,
                 timestamp INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS escrows (
+                id TEXT PRIMARY KEY,
+                job_id TEXT NOT NULL,
+                buyer_account TEXT NOT NULL,
+                worker_account TEXT,
+                club_treasury_account TEXT NOT NULL,
+                asset TEXT NOT NULL,
+                locked_amount REAL NOT NULL,
+                status TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS metadata (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -174,6 +209,12 @@ impl TideLedgerEngine {
         tx.execute(
             "INSERT OR REPLACE INTO metadata (key, value) VALUES ('coral_holding_account', ?1)",
             rusqlite::params![self.coral_vault_holding_account.to_string()],
+        )
+        .map_err(|e| LedgerError::DatabaseError(e.to_string()))?;
+
+        tx.execute(
+            "INSERT OR REPLACE INTO metadata (key, value) VALUES ('burn_sink_account', ?1)",
+            rusqlite::params![self.burn_sink_account.to_string()],
         )
         .map_err(|e| LedgerError::DatabaseError(e.to_string()))?;
 
@@ -203,6 +244,24 @@ impl TideLedgerEngine {
             .map_err(|e| LedgerError::DatabaseError(e.to_string()))?;
         }
 
+        for vault in self.escrows.values() {
+            tx.execute(
+                "INSERT OR REPLACE INTO escrows (id, job_id, buyer_account, worker_account, club_treasury_account, asset, locked_amount, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                rusqlite::params![
+                    vault.id.to_string(),
+                    vault.job_id.to_string(),
+                    vault.buyer_account.to_string(),
+                    vault.worker_account.map(|w| w.to_string()),
+                    vault.club_treasury_account.to_string(),
+                    format!("{:?}", vault.asset),
+                    vault.locked_amount,
+                    format!("{:?}", vault.status),
+                ],
+            )
+            .map_err(|e| LedgerError::DatabaseError(e.to_string()))?;
+        }
+
         tx.commit()
             .map_err(|e| LedgerError::DatabaseError(e.to_string()))?;
 
@@ -223,6 +282,17 @@ impl TideLedgerEngine {
             .ok();
 
         let holding_id = holding_id_str
+            .and_then(|s| Uuid::parse_str(&s).ok())
+            .unwrap_or_else(Uuid::new_v4);
+
+        let mut stmt = conn
+            .prepare("SELECT key, value FROM metadata WHERE key = 'burn_sink_account'")
+            .map_err(|e| LedgerError::DatabaseError(e.to_string()))?;
+        let burn_id_str: Option<String> = stmt
+            .query_row([], |row| row.get(1))
+            .ok();
+
+        let burn_id = burn_id_str
             .and_then(|s| Uuid::parse_str(&s).ok())
             .unwrap_or_else(Uuid::new_v4);
 
@@ -247,12 +317,77 @@ impl TideLedgerEngine {
         }
 
         balances.entry(holding_id).or_insert(0.0);
+        balances.entry(burn_id).or_insert(0.0);
+
+        let mut escrows = HashMap::new();
+        let escrow_table_exists: bool = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='escrows'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|c| c > 0)
+            .unwrap_or(false);
+
+        if escrow_table_exists {
+            let mut stmt = conn
+                .prepare("SELECT id, job_id, buyer_account, worker_account, club_treasury_account, asset, locked_amount, status FROM escrows")
+                .map_err(|e| LedgerError::DatabaseError(e.to_string()))?;
+            let escrow_rows = stmt
+                .query_map([], |row| {
+                    let id_str: String = row.get(0)?;
+                    let job_str: String = row.get(1)?;
+                    let buyer_str: String = row.get(2)?;
+                    let worker_str: Option<String> = row.get(3)?;
+                    let treasury_str: String = row.get(4)?;
+                    let asset_str: String = row.get(5)?;
+                    let locked_amount: f64 = row.get(6)?;
+                    let status_str: String = row.get(7)?;
+                    Ok((id_str, job_str, buyer_str, worker_str, treasury_str, asset_str, locked_amount, status_str))
+                })
+                .map_err(|e| LedgerError::DatabaseError(e.to_string()))?;
+
+            for row in escrow_rows.flatten() {
+                let (id_str, job_str, buyer_str, worker_str, treasury_str, asset_str, locked_amount, status_str) = row;
+                if let (Ok(id), Ok(job_id), Ok(buyer_account), Ok(club_treasury_account)) = (
+                    Uuid::parse_str(&id_str),
+                    Uuid::parse_str(&job_str),
+                    Uuid::parse_str(&buyer_str),
+                    Uuid::parse_str(&treasury_str),
+                ) {
+                    let worker_account = worker_str.and_then(|w| Uuid::parse_str(&w).ok());
+                    let asset = match asset_str.as_str() {
+                        "Usd" => AtlantisAsset::Usd,
+                        "Cyan" => AtlantisAsset::Cyan,
+                        "Pearl" => AtlantisAsset::Pearl,
+                        "Credit" => AtlantisAsset::Credit,
+                        _ => AtlantisAsset::Usdc,
+                    };
+                    let status = match status_str.as_str() {
+                        "CompletedReleased" => EscrowStatus::CompletedReleased,
+                        "Refunded" => EscrowStatus::Refunded,
+                        _ => EscrowStatus::AuthorizedLocked,
+                    };
+                    escrows.insert(id, CoralEscrowVault {
+                        id,
+                        job_id,
+                        buyer_account,
+                        worker_account,
+                        club_treasury_account,
+                        asset,
+                        locked_amount,
+                        status,
+                    });
+                }
+            }
+        }
 
         Ok(Self {
             balances,
             transactions: Vec::new(),
-            escrows: HashMap::new(),
+            escrows,
             coral_vault_holding_account: holding_id,
+            burn_sink_account: burn_id,
         })
     }
 
@@ -419,6 +554,18 @@ impl TideLedgerEngine {
             timestamp,
         )?;
 
+        if burned_amount > 0.0 {
+            self.record_double_entry(
+                LedgerTxType::Burn,
+                vault.job_id,
+                self.coral_vault_holding_account,
+                self.burn_sink_account,
+                vault.asset,
+                burned_amount,
+                timestamp,
+            )?;
+        }
+
         if let Some(v) = self.escrows.get_mut(&escrow_id) {
             v.worker_account = Some(worker_account);
             v.status = EscrowStatus::CompletedReleased;
@@ -557,9 +704,15 @@ impl TideLedgerEngine {
     pub fn verify_audit_invariants(&self) -> Result<AuditInvariantReport, LedgerError> {
         let mut total_debits = 0.0_f64;
         let mut total_credits = 0.0_f64;
+        let mut seen_transactions = HashSet::new();
 
         for tx in &self.transactions {
-            if tx.amount < 0.0 || !tx.amount.is_finite() {
+            if tx.amount <= 0.0 || !tx.amount.is_finite()
+                || tx.debit_account == tx.credit_account
+                || !seen_transactions.insert(tx.id)
+                || !self.balances.contains_key(&tx.debit_account)
+                || !self.balances.contains_key(&tx.credit_account)
+            {
                 return Err(LedgerError::AuditInvariantViolation);
             }
             total_debits += tx.amount;
@@ -582,6 +735,11 @@ impl TideLedgerEngine {
             .filter(|v| v.status == EscrowStatus::AuthorizedLocked)
             .map(|v| v.locked_amount)
             .sum();
+        if self.escrows.values().any(|v| !v.locked_amount.is_finite()
+            || v.locked_amount < 0.0
+            || (v.status == EscrowStatus::AuthorizedLocked && v.locked_amount == 0.0)) {
+            return Err(LedgerError::AuditInvariantViolation);
+        }
 
         let holding_balance = *self
             .balances

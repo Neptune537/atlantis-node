@@ -17,9 +17,20 @@ thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber = "0.3"
 sha2.workspace = true
+subtle = "2"
+ed25519-dalek.workspace = true
 axum = { version = "0.7", features = ["ws"] }
 tower-http = { version = "0.5", features = ["cors", "trace"] }
 futures-util = "0.3"
 sysinfo.workspace = true
 ratatui.workspace = true
 crossterm.workspace = true
+chacha20poly1305.workspace = true
+
+ring = "0.17.14"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

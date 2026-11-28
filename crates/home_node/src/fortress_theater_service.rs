@@ -356,7 +356,7 @@ mod tests {
         );
 
         assert_eq!(service.fortress.fortress_id, "fortress_alpha_citadel");
-        assert_eq!(service.fortress.rooms.len(), 3);
+        assert_eq!(service.fortress.rooms.len(), 4);
 
         let room = service.get_theater_room().expect("Theater room must exist");
         assert_eq!(room.room_type, FortressRoomType::TheaterBroadcastingChamber);

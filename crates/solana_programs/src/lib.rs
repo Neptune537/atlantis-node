@@ -5,10 +5,16 @@
 //! 33.33% / 33.33% / 33.33% tripartite governance, M-of-N timelocked treasury vault,
 //! and `.nautpak` Pearl Enclave DRM asset protection.
 
+use chacha20poly1305::{
+    aead::{Aead, KeyInit, Payload},
+    ChaCha20Poly1305, Nonce,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
+pub mod nautpak_cache;
+pub use nautpak_cache::{NautpakCacheMetadata, NautpakCacheStats, StreamedNautpakCacheManager};
 pub mod slashing;
 pub use slashing::*;
 
@@ -42,6 +48,12 @@ pub enum SolanaProgramError {
     ProposalNotActive(String),
     #[error("Proposal `{0}` has not succeeded and cannot be executed")]
     ProposalNotSucceeded(String),
+    #[error("Proposal `{proposal_id}` voting window has not closed yet (now {now}, ends at {voting_ends_at})")]
+    VotingStillOpen {
+        proposal_id: String,
+        now: u64,
+        voting_ends_at: u64,
+    },
     #[error("Voter `{0}` has already cast a vote on proposal `{1}`")]
     DuplicateVote(String, String),
     #[error("Treasury transaction `{0}` not found")]
@@ -206,6 +218,13 @@ impl CyanToken2022Mint {
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum GovernanceChamber {
+    StakingPillar,
+    PlatformPillar,
+    CommunityPillar,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum VoteChoice {
     For,
     Against,
@@ -351,8 +370,56 @@ impl DaoGovernanceEngine {
         Ok(self.proposals.get(&id).unwrap())
     }
 
+    /// Casts an independently authorized ballot in a single governance chamber per CYAN_ECONOMY_PROPOSAL.md.
+    /// One verified principal gets one vote in one eligible chamber per proposal.
+    pub fn cast_chamber_ballot(
+        &mut self,
+        proposal_id: &str,
+        voter_pubkey: &str,
+        chamber: GovernanceChamber,
+        weight: u64,
+        choice: VoteChoice,
+        current_timestamp: u64,
+    ) -> Result<u64, SolanaProgramError> {
+        self.verify_stake_governance_cap()?;
+        let proposal = self
+            .proposals
+            .get_mut(proposal_id)
+            .ok_or_else(|| SolanaProgramError::ProposalNotActive(proposal_id.to_string()))?;
+
+        if proposal.state != ProposalState::Active || current_timestamp > proposal.voting_ends_at {
+            return Err(SolanaProgramError::ProposalNotActive(proposal_id.to_string()));
+        }
+
+        if proposal.voted_principals.contains(voter_pubkey) {
+            return Err(SolanaProgramError::DuplicateVote(
+                voter_pubkey.to_string(),
+                proposal_id.to_string(),
+            ));
+        }
+
+        if weight == 0 {
+            return Err(SolanaProgramError::InsufficientQualifyingStake(0));
+        }
+
+        match chamber {
+            GovernanceChamber::StakingPillar => {
+                proposal.staking_tally.record(choice, weight);
+            }
+            GovernanceChamber::PlatformPillar => {
+                proposal.platform_tally.record(choice, weight);
+            }
+            GovernanceChamber::CommunityPillar => {
+                proposal.community_tally.record(choice, weight);
+            }
+        }
+
+        proposal.voted_principals.insert(voter_pubkey.to_string());
+        Ok(weight)
+    }
+
     /// Casts a tripartite vote on an active proposal using anti-whale quadratic staking power (`sqrt(stake)`),
-    /// platform power, and community power.
+    /// platform power, and community power (legacy combined helper).
     pub fn cast_vote(
         &mut self,
         proposal_id: &str,
@@ -372,7 +439,10 @@ impl DaoGovernanceEngine {
             return Err(SolanaProgramError::ProposalNotActive(proposal_id.to_string()));
         }
 
-        if !voter_stake_account.qualifies_for_subscription() {
+        if !voter_stake_account.qualifies_for_subscription()
+            && platform_power == 0
+            && community_power == 0
+        {
             return Err(SolanaProgramError::InsufficientQualifyingStake(
                 voter_stake_account.staked_usd_value,
             ));
@@ -388,10 +458,16 @@ impl DaoGovernanceEngine {
             ));
         }
 
-        let quadratic_stake_weight = voter_stake_account.quadratic_voting_power();
-        proposal
-            .staking_tally
-            .record(choice, quadratic_stake_weight);
+        let quadratic_stake_weight = if voter_stake_account.qualifies_for_subscription() {
+            voter_stake_account.quadratic_voting_power()
+        } else {
+            0
+        };
+        if quadratic_stake_weight > 0 {
+            proposal
+                .staking_tally
+                .record(choice, quadratic_stake_weight);
+        }
         proposal.platform_tally.record(choice, platform_power);
         proposal.community_tally.record(choice, community_power);
         proposal
@@ -432,6 +508,14 @@ impl DaoGovernanceEngine {
 
         if proposal.state != ProposalState::Active {
             return Ok(proposal.state);
+        }
+
+        if current_timestamp < proposal.voting_ends_at {
+            return Err(SolanaProgramError::VotingStillOpen {
+                proposal_id: proposal_id.to_string(),
+                now: current_timestamp,
+                voting_ends_at: proposal.voting_ends_at,
+            });
         }
 
         if current_timestamp > proposal.voting_ends_at.saturating_add(expiration_grace_period) {
@@ -668,6 +752,80 @@ pub struct NautpakEnvelope {
     pub ciphertext: Vec<u8>,
 }
 
+impl NautpakEnvelope {
+    /// Encodes this `.nautpak` envelope into a compact binary container:
+    /// `NAUTPAK2` (8B) | `version: u16 LE` | `epoch: u64 LE` | `nonce: [u8; 12]` |
+    /// `auth_tag: [u8; 16]` | `asset_id_len: u32 LE` | `asset_id` UTF-8 |
+    /// `payload_len: u64 LE` | `ciphertext`.
+    pub fn to_binary_bytes(&self) -> Vec<u8> {
+        let asset_bytes = self.header.asset_id.as_bytes();
+        let total_len = 8 + 2 + 8 + 12 + 16 + 4 + asset_bytes.len() + 8 + self.ciphertext.len();
+        let mut out = Vec::with_capacity(total_len);
+        out.extend_from_slice(&self.header.magic);
+        out.extend_from_slice(&self.header.version.to_le_bytes());
+        out.extend_from_slice(&self.header.key_rotation_epoch.to_le_bytes());
+        out.extend_from_slice(&self.header.nonce);
+        out.extend_from_slice(&self.header.auth_tag);
+        out.extend_from_slice(&(asset_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(asset_bytes);
+        out.extend_from_slice(&(self.ciphertext.len() as u64).to_le_bytes());
+        out.extend_from_slice(&self.ciphertext);
+        out
+    }
+
+    /// Decodes a compact binary `.nautpak` container, validating magic and exact bounds.
+    pub fn from_binary_bytes(bytes: &[u8]) -> Result<Self, SolanaProgramError> {
+        const FIXED_PREFIX: usize = 8 + 2 + 8 + 12 + 16 + 4;
+        if bytes.len() < FIXED_PREFIX + 8 || bytes[0..8] != NAUTPAK_MAGIC {
+            return Err(SolanaProgramError::InvalidNautpakHeader);
+        }
+        let mut pos = 8;
+        let version = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+        pos += 2;
+        let key_rotation_epoch = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&bytes[pos..pos + 12]);
+        pos += 12;
+        let mut auth_tag = [0u8; 16];
+        auth_tag.copy_from_slice(&bytes[pos..pos + 16]);
+        pos += 16;
+        let asset_id_len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+
+        let asset_end = pos.checked_add(asset_id_len).ok_or(SolanaProgramError::InvalidNautpakHeader)?;
+        let len_end = asset_end.checked_add(8).ok_or(SolanaProgramError::InvalidNautpakHeader)?;
+        if bytes.len() < len_end {
+            return Err(SolanaProgramError::InvalidNautpakHeader);
+        }
+        let asset_id = std::str::from_utf8(&bytes[pos..asset_end])
+            .map_err(|_| SolanaProgramError::InvalidNautpakHeader)?
+            .to_string();
+        pos = asset_end;
+        let payload_len_u64 = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        let remaining = bytes.len() - pos;
+        let payload_len = usize::try_from(payload_len_u64)
+            .map_err(|_| SolanaProgramError::InvalidNautpakHeader)?;
+        if payload_len != remaining {
+            return Err(SolanaProgramError::InvalidNautpakHeader);
+        }
+
+        Ok(Self {
+            header: NautpakDrmHeader {
+                magic: NAUTPAK_MAGIC,
+                version,
+                asset_id,
+                key_rotation_epoch,
+                nonce,
+                auth_tag,
+                payload_len,
+            },
+            ciphertext: bytes[pos..].to_vec(),
+        })
+    }
+}
+
 /// Implements the `.nautpak` asset protection & DRM envelope model with authenticated
 /// symmetric encryption, key rotation epochs, and ephemeral `Pearl Enclave` session key
 /// derivation so 3D assets and splats cannot be ripped by tools like AssetRipper.
@@ -712,7 +870,7 @@ impl NautpakAssetVault {
         ))
     }
 
-    /// Seals a raw 3D / Gaussian Splatting payload into an authenticated `.nautpak` envelope.
+    /// Seals a raw 3D / Gaussian Splatting payload into an authenticated `.nautpak` envelope using ChaCha20-Poly1305.
     pub fn seal_asset(
         &self,
         asset_id: impl Into<String>,
@@ -726,15 +884,35 @@ impl NautpakAssetVault {
             enclave_device_did,
             &asset_id_str,
         )?;
-        let ciphertext = Self::xor_keystream(&session_key, &nonce, plaintext);
-        let auth_tag = Self::compute_auth_tag(
-            &session_key,
-            &NAUTPAK_MAGIC,
-            self.current_epoch,
-            &nonce,
-            &asset_id_str,
-            &ciphertext,
-        );
+
+        let cipher = ChaCha20Poly1305::new_from_slice(&session_key)
+            .map_err(|_| SolanaProgramError::AuthenticationTagMismatch)?;
+        let nonce_obj = Nonce::from_slice(&nonce);
+
+        // Compute AAD containing magic, epoch, and asset_id
+        let mut aad = Vec::new();
+        aad.extend_from_slice(&NAUTPAK_MAGIC);
+        aad.extend_from_slice(&self.current_epoch.to_le_bytes());
+        aad.extend_from_slice(asset_id_str.as_bytes());
+
+        let payload = Payload {
+            msg: plaintext,
+            aad: &aad,
+        };
+
+        // ChaCha20Poly1305 encrypts and appends the 16-byte Poly1305 MAC tag
+        let mut encrypted_payload = cipher
+            .encrypt(nonce_obj, payload)
+            .map_err(|_| SolanaProgramError::AuthenticationTagMismatch)?;
+
+        if encrypted_payload.len() < 16 {
+            return Err(SolanaProgramError::AuthenticationTagMismatch);
+        }
+
+        let tag_start = encrypted_payload.len() - 16;
+        let mut auth_tag = [0u8; 16];
+        auth_tag.copy_from_slice(&encrypted_payload[tag_start..]);
+        encrypted_payload.truncate(tag_start);
 
         Ok(NautpakEnvelope {
             header: NautpakDrmHeader {
@@ -744,14 +922,14 @@ impl NautpakAssetVault {
                 key_rotation_epoch: self.current_epoch,
                 nonce,
                 auth_tag,
-                payload_len: ciphertext.len(),
+                payload_len: encrypted_payload.len(),
             },
-            ciphertext,
+            ciphertext: encrypted_payload,
         })
     }
 
-    /// Verifies the `.nautpak` magic header, key rotation epoch, and authentication tag before
-    /// decrypting the asset into ephemeral memory for the authorized `Pearl Enclave` session.
+    /// Verifies the `.nautpak` magic header, key rotation epoch, and ChaCha20-Poly1305 authentication tag
+    /// before decrypting the asset into ephemeral memory for the authorized `Pearl Enclave` session.
     pub fn unseal_asset(
         &self,
         envelope: &NautpakEnvelope,
@@ -769,24 +947,28 @@ impl NautpakAssetVault {
             &envelope.header.asset_id,
         )?;
 
-        let expected_tag = Self::compute_auth_tag(
-            &session_key,
-            &envelope.header.magic,
-            envelope.header.key_rotation_epoch,
-            &envelope.header.nonce,
-            &envelope.header.asset_id,
-            &envelope.ciphertext,
-        );
+        let cipher = ChaCha20Poly1305::new_from_slice(&session_key)
+            .map_err(|_| SolanaProgramError::AuthenticationTagMismatch)?;
+        let nonce_obj = Nonce::from_slice(&envelope.header.nonce);
 
-        if expected_tag != envelope.header.auth_tag {
-            return Err(SolanaProgramError::AuthenticationTagMismatch);
-        }
+        let mut aad = Vec::new();
+        aad.extend_from_slice(&NAUTPAK_MAGIC);
+        aad.extend_from_slice(&envelope.header.key_rotation_epoch.to_le_bytes());
+        aad.extend_from_slice(envelope.header.asset_id.as_bytes());
 
-        Ok(Self::xor_keystream(
-            &session_key,
-            &envelope.header.nonce,
-            &envelope.ciphertext,
-        ))
+        // Reconstruct ciphertext + 16-byte Poly1305 tag
+        let mut full_encrypted = Vec::with_capacity(envelope.ciphertext.len() + 16);
+        full_encrypted.extend_from_slice(&envelope.ciphertext);
+        full_encrypted.extend_from_slice(&envelope.header.auth_tag);
+
+        let payload = Payload {
+            msg: &full_encrypted,
+            aad: &aad,
+        };
+
+        cipher
+            .decrypt(nonce_obj, payload)
+            .map_err(|_| SolanaProgramError::AuthenticationTagMismatch)
     }
 
     fn kdf_mix(secret: &[u8; 32], epoch: u64, did: &[u8], asset_id: &[u8]) -> [u8; 32] {
