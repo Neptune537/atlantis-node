@@ -40,6 +40,23 @@ pub struct LinkSolanaWalletRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IssueNodeClaimChallengeRequest {
+    pub principal_did: String,
+    pub node_id: String,
+    pub node_pubkey_hex: String,
+    pub ttl_s: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommitNodeClaimRequest {
+    pub challenge: home_node::NodeClaimChallenge,
+    pub signature_hex: String,
+    pub label: Option<String>,
+    pub office_id: Option<String>,
+    pub role: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncJwksRequest {
     pub jwks_json: String,
 }
@@ -512,6 +529,46 @@ async fn post_auth_link_wallet(
         .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
+async fn post_node_claim_challenge(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<IssueNodeClaimChallengeRequest>,
+) -> Result<Json<home_node::NodeClaimChallenge>, (StatusCode, String)> {
+    let principal = authenticate_session(&state, &headers)?;
+    let now = current_time()?;
+    if principal != req.principal_did {
+        return Err((StatusCode::FORBIDDEN, "Account does not own node claim challenge".into()));
+    }
+    state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Identity store unavailable".into()))?
+        .issue_node_claim_challenge(&principal, &req.node_id, &req.node_pubkey_hex, now, req.ttl_s.unwrap_or(300))
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+async fn post_node_claim_commit(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<CommitNodeClaimRequest>,
+) -> Result<Json<home_node::sessions::AccountNodeRecord>, (StatusCode, String)> {
+    let principal = authenticate_session(&state, &headers)?;
+    let now = current_time()?;
+    if principal != req.challenge.principal_did {
+        return Err((StatusCode::FORBIDDEN, "Account does not own node claim challenge".into()));
+    }
+    state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Identity store unavailable".into()))?
+        .commit_node_claim(
+            &principal,
+            &req.challenge,
+            &req.signature_hex,
+            req.label.as_deref(),
+            req.office_id.as_deref(),
+            req.role.as_deref(),
+            now,
+        )
+        .map(Json)
+        .map_err(node_browser_error)
+}
+
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -556,6 +613,8 @@ fn auth_router(state: Arc<AppState>, origins: Vec<HeaderValue>) -> Router {
         .route("/api/auth/estate/planet", post(post_personal_planet))
         .route("/api/auth/nodes", get(get_account_nodes).post(post_account_node))
         .route("/api/auth/nodes/:node_id", delete(delete_account_node))
+        .route("/api/auth/node/claim-challenge", post(post_node_claim_challenge))
+        .route("/api/auth/node/claim-commit", post(post_node_claim_commit))
         .route("/api/auth/destinations", get(get_auth_destinations).post(post_auth_destination))
         .route("/api/auth/destinations/import", post(post_auth_destinations_import))
         .route("/api/auth/destinations/:destination_id", delete(delete_auth_destination))
@@ -1121,5 +1180,107 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(alice_del.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn node_claim_challenge_and_commit_http_routes_enforce_owner_signature_and_ownership() {
+        use ed25519_dalek::Signer;
+        let (router, _state, alice, bob) = fixture();
+
+        let node_key = atlantis_protocol::PearlEnclaveIdentity::from_label("http-edge-node");
+        let node_pubkey = node_key.did().strip_prefix("did:atlantis:").unwrap().to_string();
+
+        // Bob cannot request a challenge pretending to be Alice
+        let bad_req = post(
+            "/api/auth/node/claim-challenge",
+            &bob,
+            serde_json::json!({
+                "principal_did": "did:atlantis:alice",
+                "node_id": "test_pi_01",
+                "node_pubkey_hex": node_pubkey,
+            })
+            .to_string(),
+        );
+        let resp = router.clone().oneshot(bad_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Alice requests valid challenge
+        let challenge_req = post(
+            "/api/auth/node/claim-challenge",
+            &alice,
+            serde_json::json!({
+                "principal_did": "did:atlantis:alice",
+                "node_id": "test_pi_01",
+                "node_pubkey_hex": node_pubkey,
+            })
+            .to_string(),
+        );
+        let resp = router.clone().oneshot(challenge_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), AUTH_JSON_LIMIT).await.unwrap();
+        let challenge: home_node::NodeClaimChallenge = serde_json::from_slice(&body).unwrap();
+        assert_eq!(challenge.node_id, "test_pi_01");
+        assert_eq!(challenge.principal_did, "did:atlantis:alice");
+
+        // Node signs challenge message
+        let signature = atlantis_protocol::bytes_to_hex(
+            &node_key
+                .signing_key()
+                .sign(challenge.signing_message().as_bytes())
+                .to_bytes(),
+        );
+
+        // Bob cannot commit Alice's challenge
+        let bob_commit = post(
+            "/api/auth/node/claim-commit",
+            &bob,
+            serde_json::json!({
+                "challenge": challenge,
+                "signature_hex": signature,
+                "label": "Test Node",
+            })
+            .to_string(),
+        );
+        let resp = router.clone().oneshot(bob_commit).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Alice commits valid challenge
+        let alice_commit = post(
+            "/api/auth/node/claim-commit",
+            &alice,
+            serde_json::json!({
+                "challenge": challenge,
+                "signature_hex": signature,
+                "label": "Test Node Alice",
+                "office_id": "kuroshio_hq",
+                "role": "Edge Gateway",
+            })
+            .to_string(),
+        );
+        let resp = router.clone().oneshot(alice_commit).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), AUTH_JSON_LIMIT).await.unwrap();
+        let node_record: home_node::sessions::AccountNodeRecord = serde_json::from_slice(&body).unwrap();
+        assert_eq!(node_record.node_id, "test_pi_01");
+        assert_eq!(node_record.principal_did, "did:atlantis:alice");
+        assert_eq!(node_record.status, "CLAIMED");
+
+        // Alice now sees the node in /api/auth/nodes
+        let list_resp = router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/auth/nodes")
+                    .header("authorization", format!("Bearer {alice}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let body = to_bytes(list_resp.into_body(), AUTH_JSON_LIMIT).await.unwrap();
+        let list_doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let nodes = list_doc["nodes"].as_array().unwrap();
+        assert!(nodes.iter().any(|n| n["node_id"] == "test_pi_01"));
     }
 }

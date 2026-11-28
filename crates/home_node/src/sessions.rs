@@ -355,6 +355,10 @@ impl SessionStore {
                 principal TEXT PRIMARY KEY, wallet TEXT NOT NULL UNIQUE);
             CREATE TABLE IF NOT EXISTS wallet_challenges (
                 nonce TEXT PRIMARY KEY, principal TEXT NOT NULL, expires INTEGER NOT NULL, payload TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS node_claims (
+                node_id TEXT PRIMARY KEY, principal TEXT NOT NULL, pubkey TEXT NOT NULL, claimed_at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS node_claim_challenges (
+                nonce TEXT PRIMARY KEY, principal TEXT NOT NULL, node_id TEXT NOT NULL, expires INTEGER NOT NULL, payload TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS club_presence (
                 principal TEXT PRIMARY KEY, scene TEXT NOT NULL, seen_at INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS club_messages (
@@ -587,6 +591,176 @@ impl SessionStore {
         tx.commit().map_err(|e| e.to_string())?;
         Ok(challenge.wallet_pubkey_hex.clone())
     }
+
+    pub fn issue_node_claim_challenge(
+        &mut self,
+        principal: &str,
+        node_id: &str,
+        node_pubkey_hex: &str,
+        now: u64,
+        ttl: u64,
+    ) -> Result<crate::NodeClaimChallenge, String> {
+        let clean_node = node_id.trim();
+        if !valid_node_identifier(clean_node) {
+            return Err("node_id must be a safe ASCII identifier".into());
+        }
+        atlantis_protocol::PearlEnclaveIdentity::verifying_key_from_did(&format!("did:atlantis:{}", node_pubkey_hex.trim()))
+            .map_err(|e| e.to_string())?;
+
+        let challenge = crate::NodeClaimChallenge {
+            principal_did: principal.into(),
+            node_id: clean_node.into(),
+            node_pubkey_hex: node_pubkey_hex.trim().to_ascii_lowercase(),
+            nonce: uuid::Uuid::new_v4().simple().to_string(),
+            issued_at_s: now,
+            expires_at_s: now.saturating_add(ttl.clamp(30, 300)),
+        };
+
+        let tx = self.db.transaction().map_err(|e| e.to_string())?;
+        let registered: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM auth_accounts WHERE principal=?1)",
+                [principal],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !registered {
+            return Err("Unknown account".into());
+        }
+
+        // Check if node is already claimed by someone else
+        let current_owner: Option<String> = tx
+            .query_row(
+                "SELECT principal FROM node_claims WHERE node_id=?1",
+                [clean_node],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(owner) = current_owner {
+            if owner != principal {
+                return Err("Node is already claimed by another account".into());
+            }
+        }
+
+        tx.execute("DELETE FROM node_claim_challenges WHERE expires<=?1", [now])
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM node_claim_challenges WHERE principal=?1 AND node_id=?2",
+            [principal, clean_node],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO node_claim_challenges VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                challenge.nonce,
+                principal,
+                clean_node,
+                challenge.expires_at_s,
+                serde_json::to_string(&challenge).map_err(|e| e.to_string())?
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(challenge)
+    }
+
+    pub fn commit_node_claim(
+        &mut self,
+        principal: &str,
+        challenge: &crate::NodeClaimChallenge,
+        signature: &str,
+        label: Option<&str>,
+        office_id: Option<&str>,
+        role: Option<&str>,
+        now: u64,
+    ) -> Result<AccountNodeRecord, NodeBrowserError> {
+        if principal != challenge.principal_did {
+            return Err(NodeBrowserError::Forbidden("Challenge owner mismatch".into()));
+        }
+        challenge
+            .verify_node_signature(signature, now)
+            .map_err(NodeBrowserError::Invalid)?;
+
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
+
+        let payload: Option<String> = tx
+            .query_row(
+                "SELECT payload FROM node_claim_challenges WHERE nonce=?1 AND principal=?2 AND expires>?3",
+                params![challenge.nonce, principal, now],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
+
+        if payload.as_deref()
+            != Some(
+                serde_json::to_string(challenge)
+                    .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?
+                    .as_str(),
+            )
+        {
+            return Err(NodeBrowserError::Invalid(
+                "Unknown, expired or consumed node claim challenge".into(),
+            ));
+        }
+
+        let existing_owner: Option<String> = tx
+            .query_row(
+                "SELECT principal FROM node_claims WHERE node_id=?1",
+                [&challenge.node_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
+
+        if let Some(owner) = existing_owner {
+            if owner != principal {
+                return Err(NodeBrowserError::Forbidden(
+                    "Node is already bound to a different Atlantis account".into(),
+                ));
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO node_claims (node_id, principal, pubkey, claimed_at) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(node_id) DO UPDATE SET principal=excluded.principal, pubkey=excluded.pubkey, claimed_at=excluded.claimed_at",
+            params![
+                challenge.node_id,
+                principal,
+                challenge.node_pubkey_hex,
+                now
+            ],
+        )
+        .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
+
+        tx.execute(
+            "DELETE FROM node_claim_challenges WHERE nonce=?1",
+            [&challenge.nonce],
+        )
+        .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
+
+        tx.commit()
+            .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
+
+        // Automatically upsert into account_nodes
+        let input = RegisterAccountNodeInput {
+            node_id: challenge.node_id.clone(),
+            label: label.unwrap_or(&challenge.node_id).to_string(),
+            office_id: office_id.unwrap_or("kuroshio_hq").to_string(),
+            role: role.unwrap_or("Sovereign Node").to_string(),
+            stream_signaling_url: None,
+            status: "CLAIMED".to_string(),
+            cpu_usage_pct: 0.0,
+            ram_usage_pct: 0.0,
+            ecef_anchor: None,
+            screens: Vec::new(),
+        };
+        self.upsert_account_node(principal, &input, now)
+    }
     pub fn revoke(&mut self, token: &str) -> Result<(), String> {
         let hash = Self::hash(token)?;
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
@@ -607,6 +781,7 @@ impl SessionStore {
         tx.execute("DELETE FROM club_presence WHERE principal=?1", [principal]).map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM node_browser_sessions WHERE principal=?1", [principal]).map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM wallet_challenges WHERE principal=?1", [principal]).map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM node_claim_challenges WHERE principal=?1", [principal]).map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM auth_sessions WHERE principal=?1", [principal]).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(())
@@ -1620,5 +1795,82 @@ mod tests {
         store.delete_account_node("did:atlantis:alice", "workstation_main").unwrap();
         assert_eq!(store.list_node_browser_sessions("did:atlantis:alice", 213).unwrap().len(), 0);
         assert_eq!(store.list_account_nodes("did:atlantis:alice").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn node_claim_challenge_and_commit_survive_restart_and_reject_replay() {
+        use ed25519_dalek::Signer;
+        let path = std::env::temp_dir().join(format!("node-claim-{}.sqlite", uuid::Uuid::new_v4()));
+        let mut store = SessionStore::open(&path).unwrap();
+        let (alice, _) = store.issue("did:atlantis:alice", 100, 5000).unwrap();
+        let (_bob, _) = store.issue("did:atlantis:bob", 100, 5000).unwrap();
+        assert!(!alice.is_empty());
+
+        let node_key = atlantis_protocol::PearlEnclaveIdentity::from_label("edge-node-rpi");
+        let node_pubkey = node_key.did().strip_prefix("did:atlantis:").unwrap().to_string();
+
+        let challenge = store
+            .issue_node_claim_challenge("did:atlantis:alice", "screen_pi_60", &node_pubkey, 100, 300)
+            .unwrap();
+        let signature = atlantis_protocol::bytes_to_hex(
+            &node_key
+                .signing_key()
+                .sign(challenge.signing_message().as_bytes())
+                .to_bytes(),
+        );
+
+        drop(store);
+        let mut store = SessionStore::open(&path).unwrap();
+
+        // Cross-account claim attempt fails
+        assert!(matches!(
+            store.commit_node_claim(
+                "did:atlantis:bob",
+                &challenge,
+                &signature,
+                Some("Screen Pi"),
+                Some("kuroshio_hq"),
+                Some("Display Console"),
+                101
+            ),
+            Err(NodeBrowserError::Forbidden(_))
+        ));
+
+        // Legitimate owner claim succeeds
+        let claimed = store
+            .commit_node_claim(
+                "did:atlantis:alice",
+                &challenge,
+                &signature,
+                Some("Screen Pi"),
+                Some("kuroshio_hq"),
+                Some("Display Console"),
+                101,
+            )
+            .unwrap();
+        assert_eq!(claimed.node_id, "screen_pi_60");
+        assert_eq!(claimed.principal_did, "did:atlantis:alice");
+        assert_eq!(claimed.status, "CLAIMED");
+
+        // Replay attempt fails
+        assert!(matches!(
+            store.commit_node_claim(
+                "did:atlantis:alice",
+                &challenge,
+                &signature,
+                None,
+                None,
+                None,
+                102
+            ),
+            Err(NodeBrowserError::Invalid(_))
+        ));
+
+        // Node already claimed by alice cannot be claimed by bob even with fresh challenge
+        let bob_challenge = store.issue_node_claim_challenge("did:atlantis:bob", "screen_pi_60", &node_pubkey, 103, 300);
+        assert!(bob_challenge.is_err());
+
+        drop(store);
+        std::fs::remove_file(path).unwrap();
     }
 }

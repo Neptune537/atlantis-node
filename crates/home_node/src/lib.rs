@@ -479,6 +479,52 @@ impl SolanaWalletLinkChallenge {
     }
 }
 
+/// Expiring one-time challenge used to cryptographically bind an edge Home Node / device
+/// to an authenticated Google/Apple Atlantis principal with Ed25519 proof of possession.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeClaimChallenge {
+    pub principal_did: String,
+    pub node_id: String,
+    pub node_pubkey_hex: String,
+    pub nonce: String,
+    pub issued_at_s: u64,
+    pub expires_at_s: u64,
+}
+
+impl NodeClaimChallenge {
+    /// Constructs canonical ASCII challenge message for node hardware key signature.
+    pub fn signing_message(&self) -> String {
+        format!(
+            "KUROSHIO_NODE_CLAIM_V1\ndid:{}\nnode:{}\npubkey:{}\nnonce:{}\nexpires:{}",
+            self.principal_did, self.node_id, self.node_pubkey_hex, self.nonce, self.expires_at_s
+        )
+    }
+
+    /// Verifies node's Ed25519 signature over `signing_message()` and checks expiry.
+    pub fn verify_node_signature(
+        &self,
+        signature_hex: &str,
+        current_time_s: u64,
+    ) -> Result<(), String> {
+        if current_time_s > self.expires_at_s {
+            return Err("Node claim challenge has expired".to_string());
+        }
+        let target_did = format!("did:atlantis:{}", self.node_pubkey_hex);
+        let verifying_key = PearlEnclaveIdentity::verifying_key_from_did(&target_did)
+            .map_err(|e| format!("Invalid node public key: {}", e))?;
+        let sig_bytes = atlantis_protocol::hex_to_bytes(signature_hex)
+            .map_err(|e| format!("Invalid signature hex: {}", e))?;
+        let sig_arr: [u8; 64] = sig_bytes
+            .try_into()
+            .map_err(|_| "Node Ed25519 signature must be 64 bytes".to_string())?;
+        let sig = ed25519_dalek::Signature::from_bytes(&sig_arr);
+        use ed25519_dalek::Verifier;
+        verifying_key
+            .verify(self.signing_message().as_bytes(), &sig)
+            .map_err(|_| "Node Ed25519 signature verification failed".to_string())
+    }
+}
+
 /// JSON Web Key (JWK) descriptor fetched from Google (`https://www.googleapis.com/oauth2/v3/certs`)
 /// or Apple ID (`https://appleid.apple.com/auth/keys`) JWKS endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
