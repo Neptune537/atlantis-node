@@ -48,6 +48,7 @@ const ALLOWED_ORIGINS: &[&str] = &[
     "https://heavenlybound-lite.pages.dev",
     "https://play.tr7n7t7.com",
     "https://lite.tr7n7t7.com",
+    "https://office.tr7n7t7.com",
 ];
 
 struct ClientEntry {
