@@ -13,8 +13,6 @@ use uuid::Uuid;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod durable;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod durable;
 pub mod privacy_pool;
 /// Opt-in integer, asset-isolated staging engine. Legacy databases are not auto-migrated.
 pub mod v2;
