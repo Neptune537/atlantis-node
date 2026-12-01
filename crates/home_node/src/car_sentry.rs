@@ -68,7 +68,10 @@ impl VehicleSentryPacket {
     }
 
     /// Verifies that the sentry packet signature matches the vehicle identity pubkey.
-    pub fn verify_signature(&self, identity: &PearlEnclaveIdentity) -> Result<bool, AtlantisProtocolError> {
+    pub fn verify_signature(
+        &self,
+        identity: &PearlEnclaveIdentity,
+    ) -> Result<bool, AtlantisProtocolError> {
         let payload = format!(
             "{}:{}:{:.2}:{}:{:.5}:{:.5}:{:.1}:{:?}",
             self.vehicle_id,
@@ -82,7 +85,11 @@ impl VehicleSentryPacket {
         );
 
         let digest = sha2::Sha256::digest(payload.as_bytes());
-        Ok(PearlEnclaveIdentity::verify_raw_digest(&identity.did(), &digest.into(), &self.signature))
+        Ok(PearlEnclaveIdentity::verify_raw_digest(
+            &identity.did(),
+            &digest.into(),
+            &self.signature,
+        ))
     }
 }
 

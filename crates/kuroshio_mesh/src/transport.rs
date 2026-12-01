@@ -124,16 +124,22 @@ impl BrowserMeshTransport {
             deterministic_turn_counter: 0,
         };
         // Auto-subscribe to default squad topic
-        transport.subscribed_topics.insert("squad:coop:v1".to_string());
-        transport.subscribed_topics.insert("squad:dice:v1".to_string());
+        transport
+            .subscribed_topics
+            .insert("squad:coop:v1".to_string());
+        transport
+            .subscribed_topics
+            .insert("squad:dice:v1".to_string());
         transport
     }
 
     /// Connects to a squad room.
     pub fn join_squad_room(&mut self, room_id: String) {
         self.active_squad_room_id = Some(room_id.clone());
-        self.subscribed_topics.insert(format!("squad:{}:state", room_id));
-        self.subscribed_topics.insert(format!("squad:{}:dice", room_id));
+        self.subscribed_topics
+            .insert(format!("squad:{}:state", room_id));
+        self.subscribed_topics
+            .insert(format!("squad:{}:dice", room_id));
     }
 
     /// Registers a newly established peer connection (e.g. from WebRTC onopen).

@@ -3,10 +3,8 @@
 //! Bridges the 24/7 Siren Theater broadcast engine into the sovereign Atlantis Club Home Node,
 //! anchoring the radio turntables and acoustics inside a specific Room within the Club's Fortress on Nautilus.
 
-use atlantis_protocol::{
-    ClubFortressAnchor, FortressTheaterState,
-};
 use crate::ClubOfficerRole;
+use atlantis_protocol::{ClubFortressAnchor, FortressTheaterState};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,14 +175,9 @@ impl FortressTheaterService {
     pub fn auto_tick_seven_daughters(&mut self, current_hour_24: u8) -> &SevenDaughtersPiSchedule {
         if self.auto_daemon_running {
             let sched = SevenDaughtersPiSchedule::for_hour(current_hour_24, &self.pi_lan_host);
-            self.state.now_playing_title = format!(
-                "{} • {:.0} Hz",
-                sched.genre_title, sched.harmonic_hz
-            );
-            self.state.now_playing_artist = format!(
-                "The Seven Daughters // {}",
-                sched.name
-            );
+            self.state.now_playing_title =
+                format!("{} • {:.0} Hz", sched.genre_title, sched.harmonic_hz);
+            self.state.now_playing_artist = format!("The Seven Daughters // {}", sched.name);
             self.state.live_broadcaster = format!(
                 "Daughter #{}: {} [{}] @ {}",
                 sched.daughter_index, sched.name, sched.callsign, self.pi_lan_host
@@ -317,9 +310,14 @@ impl FortressTheaterService {
     }
 
     /// Dispatches the visual aspect to Ursula in Lumeria (`did:atlantis:ursula-node-manager`) where graphical tools reside.
-    pub fn export_visual_telemetry(&self, camera_ecef: [f64; 3]) -> atlantis_protocol::TheaterVisualTelemetry {
+    pub fn export_visual_telemetry(
+        &self,
+        camera_ecef: [f64; 3],
+    ) -> atlantis_protocol::TheaterVisualTelemetry {
         let mut visual = self.state.visual_telemetry.clone();
-        let room_ecef = self.get_theater_room_ecef().unwrap_or(self.fortress.ecef_coords);
+        let room_ecef = self
+            .get_theater_room_ecef()
+            .unwrap_or(self.fortress.ecef_coords);
 
         // Convert 64-bit Nautilus ECEF to 32-bit camera-relative coordinates for Lumeria Cook-Torrance GGX PBR shaders
         visual.camera_relative_turntable_pos = [
@@ -331,7 +329,12 @@ impl FortressTheaterService {
     }
 
     /// Ingests real-time FFT spectrum bins and updates visual telemetry for Ursula.
-    pub fn update_visual_spectrum(&mut self, bands: [f32; 4], deck_a_rot_deg: f32, deck_b_rot_deg: f32) {
+    pub fn update_visual_spectrum(
+        &mut self,
+        bands: [f32; 4],
+        deck_a_rot_deg: f32,
+        deck_b_rot_deg: f32,
+    ) {
         self.state.visual_telemetry.frequency_bands = bands;
         self.state.visual_telemetry.deck_a_rotation_deg = deck_a_rot_deg;
         self.state.visual_telemetry.deck_b_rotation_deg = deck_b_rot_deg;
@@ -363,7 +366,9 @@ mod tests {
         assert_eq!(room.name, "Siren Theater & Vinyl Conductor Deck");
 
         // Verify exact 64-bit ECEF coordinates computation
-        let room_ecef = service.get_theater_room_ecef().expect("Room ECEF must be valid");
+        let room_ecef = service
+            .get_theater_room_ecef()
+            .expect("Room ECEF must be valid");
         assert!(room_ecef[0].abs() > 1000.0);
         assert!(room_ecef[1].abs() > 1000.0);
     }
@@ -462,14 +467,24 @@ mod tests {
 
         // 1. Verify sound aspect mapped to Sebastian in Atlantis
         let sound = service.export_sound_telemetry();
-        assert_eq!(service.state.node_division.sound_worker_did, "did:atlantis:sebastian-edgecrab-tier3");
+        assert_eq!(
+            service.state.node_division.sound_worker_did,
+            "did:atlantis:sebastian-edgecrab-tier3"
+        );
         assert_eq!(sound.sound_conductor, "Sebastian (Court Conductor)");
         assert_eq!(sound.sample_rate_hz, 48000);
         assert_eq!(sound.channels, 2);
 
         // 2. Verify visual aspect mapped to Ursula in Lumeria
-        assert_eq!(service.state.node_division.visual_engine_did, "did:atlantis:ursula-node-manager");
-        assert!(service.state.node_division.visual_engine_target.contains("Lumeria"));
+        assert_eq!(
+            service.state.node_division.visual_engine_did,
+            "did:atlantis:ursula-node-manager"
+        );
+        assert!(service
+            .state
+            .node_division
+            .visual_engine_target
+            .contains("Lumeria"));
 
         // Update real-time FFT spectrum and turntable rotation
         service.update_visual_spectrum([180.0, 120.0, 95.0, 60.0], 45.0, 0.0);

@@ -14,8 +14,8 @@
 //! immediately voids approval unless explicitly re-authorized by an executive Club Officer
 //! (`ClubOfficerRole::PresidentOrMaster` or `TylerOrEnforcer`).
 
-use sha2::{Digest, Sha256};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 /// Launch specification for a host daemon or sidecar service.
@@ -103,7 +103,8 @@ impl ServiceApprovalGate {
             approved_at_s: now_secs,
             auto_restart_allowed,
         };
-        self.approvals.insert(spec.service_id.clone(), record.clone());
+        self.approvals
+            .insert(spec.service_id.clone(), record.clone());
         record
     }
 

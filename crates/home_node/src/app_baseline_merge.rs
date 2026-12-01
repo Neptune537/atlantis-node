@@ -178,13 +178,19 @@ mod tests {
 
         // Local agent customized config.json
         let mut mine = FileTree::new();
-        mine.insert("config.json".into(), b"{\"theme\": \"cyberpunk_cyan\"}".to_vec());
+        mine.insert(
+            "config.json".into(),
+            b"{\"theme\": \"cyberpunk_cyan\"}".to_vec(),
+        );
         mine.insert("hud.js".into(), b"function renderHud() {}".to_vec());
 
         // Upstream release updated hud.js with new radar features
         let mut theirs = FileTree::new();
         theirs.insert("config.json".into(), b"{\"theme\": \"dark\"}".to_vec());
-        theirs.insert("hud.js".into(), b"function renderHud() { updateRadar(); }".to_vec());
+        theirs.insert(
+            "hud.js".into(),
+            b"function renderHud() { updateRadar(); }".to_vec(),
+        );
         theirs.insert("radar.js".into(), b"function updateRadar() {}".to_vec());
 
         let res = merge_3way_trees(
@@ -228,7 +234,15 @@ mod tests {
         );
 
         assert_eq!(res.conflicts.len(), 1);
-        let content = String::from_utf8(res.files.get("store.json").unwrap().as_ref().unwrap().clone()).unwrap();
+        let content = String::from_utf8(
+            res.files
+                .get("store.json")
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
         assert!(content.contains("<<<<<<< MINE"));
         assert!(content.contains("v1-local"));
         assert!(content.contains(">>>>>>> THEIRS"));

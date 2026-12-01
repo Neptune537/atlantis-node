@@ -5,7 +5,7 @@ use axum::{
         ws::{Message, WebSocket},
         State, WebSocketUpgrade,
     },
-    http::{StatusCode, HeaderMap},
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::get,
     Json, Router,
@@ -183,9 +183,7 @@ fn read_system_telemetry(
             label.contains("cpu") || label.contains("core") || label.contains("soc")
         })
         .and_then(|c| c.temperature())
-        .or_else(|| {
-            components.iter().next().and_then(|c| c.temperature())
-        })
+        .or_else(|| components.iter().next().and_then(|c| c.temperature()))
         .or_else(|| {
             std::fs::read_to_string("/sys/class/thermal/thermal_zone0/temp")
                 .ok()
@@ -215,7 +213,11 @@ async fn get_audit_report(State(state): State<Arc<AppState>>) -> Json<AuditRepor
             status: "success".to_string(),
             total_user_balances: report.total_account_balances,
             total_platform_liabilities: report.active_escrow_locked,
-            total_treasury_balances: *node.ledger.balances.get(&node.club_treasury_account).unwrap_or(&0.0),
+            total_treasury_balances: *node
+                .ledger
+                .balances
+                .get(&node.club_treasury_account)
+                .unwrap_or(&0.0),
             reconciled_assets: report.total_account_balances + report.active_escrow_locked,
             is_balanced: report.invariants_passed,
             allocations_valid: true,
@@ -237,7 +239,9 @@ async fn get_audit_report(State(state): State<Arc<AppState>>) -> Json<AuditRepor
     }
 }
 
-async fn get_marketplace_tasks(State(state): State<Arc<AppState>>) -> Json<Vec<atlantis_protocol::KuroshioEventEnvelope>> {
+async fn get_marketplace_tasks(
+    State(state): State<Arc<AppState>>,
+) -> Json<Vec<atlantis_protocol::KuroshioEventEnvelope>> {
     let node = state.home_node.read().await;
     Json(node.consensus.log_entries.clone())
 }
@@ -252,12 +256,17 @@ async fn post_create_task(
         .unwrap_or_default()
         .as_secs();
 
-    let category = payload.category.unwrap_or_else(|| atlantis_protocol::JobCategory::ComputeTask {
-        shader_or_pipeline: "dem_tile_baking_wgsl".to_string(),
-        input_uri: "gyre://tiles/dem/tile_34_82.bin".to_string(),
-    });
+    let category =
+        payload
+            .category
+            .unwrap_or_else(|| atlantis_protocol::JobCategory::ComputeTask {
+                shader_or_pipeline: "dem_tile_baking_wgsl".to_string(),
+                input_uri: "gyre://tiles/dem/tile_34_82.bin".to_string(),
+            });
 
-    let asset = payload.asset.unwrap_or(atlantis_protocol::AtlantisAsset::Usdc);
+    let asset = payload
+        .asset
+        .unwrap_or(atlantis_protocol::AtlantisAsset::Usdc);
     let min_poh = payload.min_poh_score.unwrap_or(50.0);
 
     match node.dispatch_marketplace_job(
@@ -290,7 +299,10 @@ async fn post_approve_daemon(
         now,
         req.auto_restart.unwrap_or(true),
     );
-    info!("[Service Gate] Approved service {} with fingerprint {}", record.service_id, record.approved_fingerprint);
+    info!(
+        "[Service Gate] Approved service {} with fingerprint {}",
+        record.service_id, record.approved_fingerprint
+    );
     Ok(Json(record))
 }
 
@@ -325,7 +337,9 @@ async fn post_verify_daemon_launch(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let gate = state.service_gate.read().await;
     match gate.verify_launch(&spec) {
-        Ok(()) => Ok(Json(serde_json::json!({ "status": "authorized", "fingerprint": spec.compute_fingerprint() }))),
+        Ok(()) => Ok(Json(
+            serde_json::json!({ "status": "authorized", "fingerprint": spec.compute_fingerprint() }),
+        )),
         Err(e) => Err((StatusCode::FORBIDDEN, e.to_string())),
     }
 }
@@ -356,7 +370,10 @@ async fn post_3way_app_merge(
 
     let mut merged_utf8 = std::collections::BTreeMap::new();
     for (k, v) in outcome.files {
-        merged_utf8.insert(k, v.map(|bytes| String::from_utf8_lossy(&bytes).to_string()));
+        merged_utf8.insert(
+            k,
+            v.map(|bytes| String::from_utf8_lossy(&bytes).to_string()),
+        );
     }
 
     Ok(Json(MergeStoreAppResponse {
@@ -368,34 +385,92 @@ async fn post_3way_app_merge(
 }
 
 fn bearer(headers: &HeaderMap) -> Result<&str, (StatusCode, String)> {
-    headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or((StatusCode::UNAUTHORIZED, "Bearer session required".into()))
 }
-fn authenticate_session(state: &AppState, headers: &HeaderMap) -> Result<String, (StatusCode, String)> {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Clock unavailable".into()))?.as_secs();
-    state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+fn authenticate_session(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<String, (StatusCode, String)> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Clock unavailable".into()))?
+        .as_secs();
+    state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session store unavailable".into(),
+            )
+        })?
         .authenticate(bearer(headers)?, now)
-        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or expired session".into()))
+        .map_err(|_| {
+            (
+                StatusCode::UNAUTHORIZED,
+                "Invalid or expired session".into(),
+            )
+        })
 }
 #[derive(Deserialize)]
-struct LogoutRequest { #[serde(default)] all_sessions: bool }
-async fn post_auth_logout(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(req): Json<LogoutRequest>)
-    -> Result<StatusCode, (StatusCode, String)> {
+struct LogoutRequest {
+    #[serde(default)]
+    all_sessions: bool,
+}
+async fn post_auth_logout(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<LogoutRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
     let principal = authenticate_session(&state, &headers)?;
-    let mut store = state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?;
-    if req.all_sessions { store.revoke_all(&principal) } else { store.revoke(bearer(&headers)?) }
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session revocation failed".into()))?;
+    let mut store = state.sessions.lock().map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Session store unavailable".into(),
+        )
+    })?;
+    if req.all_sessions {
+        store.revoke_all(&principal)
+    } else {
+        store.revoke(bearer(&headers)?)
+    }
+    .map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Session revocation failed".into(),
+        )
+    })?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn get_auth_me(State(state): State<Arc<AppState>>, headers: HeaderMap)
-    -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+async fn get_auth_me(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let principal = authenticate_session(&state, &headers)?;
-    let wallet = state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Identity store unavailable".into()))?
-        .wallet(&principal).map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Wallet lookup failed".into()))?;
-    Ok(Json(serde_json::json!({"principal_did":principal,"linked_solana_wallet":wallet})))
+    let wallet = state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Identity store unavailable".into(),
+            )
+        })?
+        .wallet(&principal)
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Wallet lookup failed".into(),
+            )
+        })?;
+    Ok(Json(
+        serde_json::json!({"principal_did":principal,"linked_solana_wallet":wallet}),
+    ))
 }
 
 async fn post_auth_oidc_login(
@@ -407,16 +482,49 @@ async fn post_auth_oidc_login(
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .map(|d| d.as_secs());
-    node.jwks_verifier.ensure_google_keys().await
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Identity provider keys unavailable".into()))?;
-    let mut session = node.jwks_verifier.verify_and_bind_jwt_at(&req.id_token, now)
+    node.jwks_verifier.ensure_google_keys().await.map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Identity provider keys unavailable".into(),
+        )
+    })?;
+    let mut session = node
+        .jwks_verifier
+        .verify_and_bind_jwt_at(&req.id_token, now)
         .map_err(|e| (StatusCode::UNAUTHORIZED, e))?;
     let now = now.ok_or((StatusCode::SERVICE_UNAVAILABLE, "Clock unavailable".into()))?;
-    let (token, expires) = state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+    let (token, expires) = state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session store unavailable".into(),
+            )
+        })?
         .issue(&session.did, now, session.expires_at_s)
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session persistence failed".into()))?;
-    session.linked_solana_wallet = state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Identity store unavailable".into()))?
-        .wallet(&session.did).map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Wallet lookup failed".into()))?;
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session persistence failed".into(),
+            )
+        })?;
+    session.linked_solana_wallet = state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Identity store unavailable".into(),
+            )
+        })?
+        .wallet(&session.did)
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Wallet lookup failed".into(),
+            )
+        })?;
     session.session_token = token;
     session.expires_at_s = expires;
     Ok(Json(session))
@@ -427,7 +535,10 @@ async fn post_auth_align_accounts(
     Json(req): Json<AlignAccountsRequest>,
 ) -> Result<Json<home_node::VerifiedAtlantisSession>, (StatusCode, String)> {
     let _ = (state, req);
-    Err((StatusCode::FORBIDDEN, "Account alignment requires durable migration support".into()))
+    Err((
+        StatusCode::FORBIDDEN,
+        "Account alignment requires durable migration support".into(),
+    ))
 }
 
 async fn post_auth_issue_challenge(
@@ -441,11 +552,28 @@ async fn post_auth_issue_challenge(
         .unwrap_or_default()
         .as_secs();
     if principal != req.principal_did {
-        return Err((StatusCode::FORBIDDEN, "Account does not own wallet challenge".into()));
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Account does not own wallet challenge".into(),
+        ));
     }
-    state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Identity store unavailable".into()))?
-        .issue_wallet_challenge(&principal, &req.wallet_pubkey_hex, now, req.ttl_s.unwrap_or(300))
-        .map(Json).map_err(|e| (StatusCode::BAD_REQUEST, e))
+    state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Identity store unavailable".into(),
+            )
+        })?
+        .issue_wallet_challenge(
+            &principal,
+            &req.wallet_pubkey_hex,
+            now,
+            req.ttl_s.unwrap_or(300),
+        )
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
 async fn post_auth_sync_jwks(
@@ -453,7 +581,10 @@ async fn post_auth_sync_jwks(
     Json(req): Json<SyncJwksRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let _ = (state, req);
-    Err((StatusCode::FORBIDDEN, "Client-supplied signing keys are forbidden".into()))
+    Err((
+        StatusCode::FORBIDDEN,
+        "Client-supplied signing keys are forbidden".into(),
+    ))
 }
 
 async fn post_auth_link_wallet(
@@ -467,7 +598,10 @@ async fn post_auth_link_wallet(
         .unwrap_or_default()
         .as_secs();
     if principal != req.challenge.principal_did {
-        return Err((StatusCode::FORBIDDEN, "Account does not own wallet challenge".into()));
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Account does not own wallet challenge".into(),
+        ));
     }
     state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Identity store unavailable".into()))?
         .link_wallet(&principal, &req.challenge, &req.signature_hex, now)
@@ -504,7 +638,12 @@ async fn post_graduate_initiate(
             atlantis_protocol::LocationDisclosurePolicy::ObfuscatedSector { sector_id: 1001 },
         )
         .map(Json)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Graduation Error: {}", e)))
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Graduation Error: {}", e),
+            )
+        })
 }
 
 async fn post_assign_role(
@@ -526,7 +665,13 @@ async fn get_charter_strategies(
     State(state): State<Arc<AppState>>,
 ) -> Json<Vec<home_node::CharterStrategy>> {
     let node = state.home_node.read().await;
-    let strats: Vec<_> = node.charter_plugin.state.active_strategies.values().cloned().collect();
+    let strats: Vec<_> = node
+        .charter_plugin
+        .state
+        .active_strategies
+        .values()
+        .cloned()
+        .collect();
     Json(strats)
 }
 
@@ -572,7 +717,10 @@ async fn post_charter_office_totem(
         &req.strategy_id,
     ) {
         Some(totem) => Ok(Json(totem)),
-        None => Err((StatusCode::NOT_FOUND, format!("Strategy '{}' not found", req.strategy_id))),
+        None => Err((
+            StatusCode::NOT_FOUND,
+            format!("Strategy '{}' not found", req.strategy_id),
+        )),
     }
 }
 
@@ -586,7 +734,12 @@ async fn post_provision_store_stake(
         .map(|d| d.as_secs())
         .unwrap_or(1_730_000_000);
 
-    let current_bal = node.ledger.balances.get(&req.node_account).copied().unwrap_or(0.0);
+    let current_bal = node
+        .ledger
+        .balances
+        .get(&req.node_account)
+        .copied()
+        .unwrap_or(0.0);
     if current_bal < req.annual_stake_usd {
         return Err((
             StatusCode::PAYMENT_REQUIRED,
@@ -596,7 +749,11 @@ async fn post_provision_store_stake(
             ),
         ));
     }
-    if !node.ledger.balances.contains_key(&req.network_pool_treasury) {
+    if !node
+        .ledger
+        .balances
+        .contains_key(&req.network_pool_treasury)
+    {
         node.ledger.seed_account(req.network_pool_treasury, 0.0);
     }
 
@@ -614,7 +771,11 @@ async fn post_provision_store_stake(
         now,
     ) {
         Ok((vault, drip_tx)) => {
-            let pool_bal = ledger.balances.get(&req.network_pool_treasury).copied().unwrap_or(0.0);
+            let pool_bal = ledger
+                .balances
+                .get(&req.network_pool_treasury)
+                .copied()
+                .unwrap_or(0.0);
             Ok(Json(serde_json::json!({
                 "status": "PROVISIONED",
                 "escrow_vault_id": vault.id,
@@ -623,7 +784,10 @@ async fn post_provision_store_stake(
                 "network_pool_balance_usd": pool_bal
             })))
         }
-        Err(e) => Err((StatusCode::BAD_REQUEST, format!("Stake provisioning failed: {}", e))),
+        Err(e) => Err((
+            StatusCode::BAD_REQUEST,
+            format!("Stake provisioning failed: {}", e),
+        )),
     }
 }
 
@@ -650,7 +814,10 @@ async fn post_monthly_stake_drip(
             "drip_amount_usd": tx.amount,
             "destination_treasury": tx.credit_account
         }))),
-        Err(e) => Err((StatusCode::BAD_REQUEST, format!("Monthly drip failed: {}", e))),
+        Err(e) => Err((
+            StatusCode::BAD_REQUEST,
+            format!("Monthly drip failed: {}", e),
+        )),
     }
 }
 
@@ -720,10 +887,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let subscriber = FmtSubscriber::builder()
         .with_max_level(Level::INFO)
         .finish();
-    tracing::subscriber::set_global_default(subscriber)
-        .expect("setting default subscriber failed");
+    tracing::subscriber::set_global_default(subscriber).expect("setting default subscriber failed");
 
-    let node_id = std::env::var("ATLANTIS_NODE_ID").unwrap_or_else(|_| "zero-rpi-node-01".to_string());
+    let node_id =
+        std::env::var("ATLANTIS_NODE_ID").unwrap_or_else(|_| "zero-rpi-node-01".to_string());
     let dividend_rate: f64 = std::env::var("ATLANTIS_DIVIDEND_RATE")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -736,7 +903,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("Treasury Dividend Rate: {:.2}%", dividend_rate * 100.0);
 
     let mut home_node = ClubHomeNode::new(&node_id, dividend_rate);
-    for peer in peers_env.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    for peer in peers_env
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         home_node.consensus.add_peer(peer);
         info!("Registered consensus peer: {}", peer);
     }
@@ -746,11 +917,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::path::Path::new(sqlite_db_path).exists() {
         match tide_ledger::TideLedgerEngine::load_from_sqlite(sqlite_db_path) {
             Ok(restored_ledger) => {
-                info!("Restored {} account balances from SQLite ledger", restored_ledger.balances.len());
+                info!(
+                    "Restored {} account balances from SQLite ledger",
+                    restored_ledger.balances.len()
+                );
                 home_node.ledger = restored_ledger;
             }
             Err(e) => {
-                error!("Failed to restore SQLite ledger: {}. Initializing fresh ledger.", e);
+                error!(
+                    "Failed to restore SQLite ledger: {}. Initializing fresh ledger.",
+                    e
+                );
             }
         }
     }
@@ -763,13 +940,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    info!("Treasury account seeded: {}", home_node.club_treasury_account);
-    info!("OpenRaft consensus initialized. Current role: {:?}", home_node.consensus.role);
+    info!(
+        "Treasury account seeded: {}",
+        home_node.club_treasury_account
+    );
+    info!(
+        "OpenRaft consensus initialized. Current role: {:?}",
+        home_node.consensus.role
+    );
     info!("Local AI Gate status: ready");
-    info!("DTN store active: WAN status = {}", home_node.dtn_store.is_wan_online);
+    info!(
+        "DTN store active: WAN status = {}",
+        home_node.dtn_store.is_wan_online
+    );
 
     // Check if running in headless mode or if TUI should launch
-    let is_headless = std::env::var("ATLANTIS_HEADLESS").map(|v| v == "1" || v == "true").unwrap_or(false)
+    let is_headless = std::env::var("ATLANTIS_HEADLESS")
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(false)
         || std::env::args().any(|arg| arg == "--headless" || arg == "--daemon");
 
     // Broadcast channel for WebSocket telemetry stream
@@ -785,7 +973,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = Arc::new(AppState {
         sessions: std::sync::Mutex::new({
             let path = std::env::var_os("ATLANTIS_SESSION_DB")
-                .map(std::path::PathBuf::from).unwrap_or_else(|| "data/auth-sessions.sqlite".into());
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| "data/auth-sessions.sqlite".into());
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent).expect("create private session data directory");
             }
@@ -838,7 +1027,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .filter(|v| v.status == tide_ledger::EscrowStatus::AuthorizedLocked)
                     .map(|v| v.locked_amount)
                     .sum();
-                tui_lock.monthly_pool_drip_usd = node.subscription_ledger.subscriptions.len() as f64 * node.subscription_ledger.engine.monthly_subscription_fee_usd;
+                tui_lock.monthly_pool_drip_usd = node.subscription_ledger.subscriptions.len()
+                    as f64
+                    * node.subscription_ledger.engine.monthly_subscription_fee_usd;
             }
         }
     });
@@ -873,7 +1064,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Periodic auto-sync to SQLite disk
             if std::path::Path::new("/app/data").exists() {
-                if let Err(e) = node.ledger.persist_to_sqlite("/app/data/atlantis_ledger.db") {
+                if let Err(e) = node
+                    .ledger
+                    .persist_to_sqlite("/app/data/atlantis_ledger.db")
+                {
                     error!("Failed to persist ledger to SQLite: {}", e);
                 }
             }
@@ -886,37 +1080,86 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Setup REST API Router on Port 8081
     let api_router = Router::new()
         .route("/api/audit/report", get(get_audit_report))
-        .route("/api/marketplace/tasks", get(get_marketplace_tasks).post(post_create_task))
+        .route(
+            "/api/marketplace/tasks",
+            get(get_marketplace_tasks).post(post_create_task),
+        )
         .route("/api/club/officers", get(get_club_officers))
-        .route("/api/club/graduate", axum::routing::post(post_graduate_initiate))
-        .route("/api/club/officers/assign", axum::routing::post(post_assign_role))
+        .route(
+            "/api/club/graduate",
+            axum::routing::post(post_graduate_initiate),
+        )
+        .route(
+            "/api/club/officers/assign",
+            axum::routing::post(post_assign_role),
+        )
         // Charter plugin routes for daemons in Nautilus office
         .route("/api/charter/strategies", get(get_charter_strategies))
-        .route("/api/charter/strategy/toggle", axum::routing::post(post_toggle_charter_strategy))
-        .route("/api/charter/office/totem", axum::routing::post(post_charter_office_totem))
+        .route(
+            "/api/charter/strategy/toggle",
+            axum::routing::post(post_toggle_charter_strategy),
+        )
+        .route(
+            "/api/charter/office/totem",
+            axum::routing::post(post_charter_office_totem),
+        )
         // Store Node $12 Annual Stake and $1 Monthly Network Pool Drip
-        .route("/api/store/provision-stake", axum::routing::post(post_provision_store_stake))
-        .route("/api/store/monthly-drip", axum::routing::post(post_monthly_stake_drip))
+        .route(
+            "/api/store/provision-stake",
+            axum::routing::post(post_provision_store_stake),
+        )
+        .route(
+            "/api/store/monthly-drip",
+            axum::routing::post(post_monthly_stake_drip),
+        )
         // Daemon service fingerprinting & launch authorization
         .route("/api/service/schema", get(get_service_schema))
-        .route("/api/service/approve", axum::routing::post(post_approve_daemon))
-        .route("/api/service/verify", axum::routing::post(post_verify_daemon_launch))
+        .route(
+            "/api/service/approve",
+            axum::routing::post(post_approve_daemon),
+        )
+        .route(
+            "/api/service/verify",
+            axum::routing::post(post_verify_daemon_launch),
+        )
         // 3-way baseline app store merge
-        .route("/api/store/app/merge", axum::routing::post(post_3way_app_merge))
+        .route(
+            "/api/store/app/merge",
+            axum::routing::post(post_3way_app_merge),
+        )
         // Consumer OIDC (Google & Apple ID) sign-in, account alignment, and Solana wallet linking
-        .merge(Router::new()
-        .route("/api/auth/me", get(get_auth_me))
-        .route("/api/auth/logout", axum::routing::post(post_auth_logout))
-        .route("/api/auth/oidc", axum::routing::post(post_auth_oidc_login))
-        .route("/api/auth/align", axum::routing::post(post_auth_align_accounts))
-        .route("/api/auth/wallet-challenge", axum::routing::post(post_auth_issue_challenge))
-        .route("/api/auth/link-wallet", axum::routing::post(post_auth_link_wallet))
-        .route("/api/auth/jwks-sync", axum::routing::post(post_auth_sync_jwks))
-        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)))
-        .layer(axum::middleware::map_response(|mut response: axum::response::Response| async move {
-            response.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
-            response
-        }))
+        .merge(
+            Router::new()
+                .route("/api/auth/me", get(get_auth_me))
+                .route("/api/auth/logout", axum::routing::post(post_auth_logout))
+                .route("/api/auth/oidc", axum::routing::post(post_auth_oidc_login))
+                .route(
+                    "/api/auth/align",
+                    axum::routing::post(post_auth_align_accounts),
+                )
+                .route(
+                    "/api/auth/wallet-challenge",
+                    axum::routing::post(post_auth_issue_challenge),
+                )
+                .route(
+                    "/api/auth/link-wallet",
+                    axum::routing::post(post_auth_link_wallet),
+                )
+                .route(
+                    "/api/auth/jwks-sync",
+                    axum::routing::post(post_auth_sync_jwks),
+                )
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .layer(axum::middleware::map_response(
+            |mut response: axum::response::Response| async move {
+                response.headers_mut().insert(
+                    axum::http::header::CACHE_CONTROL,
+                    axum::http::HeaderValue::from_static("no-store"),
+                );
+                response
+            },
+        ))
         .layer(CorsLayer::permissive())
         .with_state(Arc::clone(&state));
 
@@ -1006,7 +1249,10 @@ mod auth_route_tests {
     use super::*;
     fn headers(token: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
-        headers.insert(axum::http::header::AUTHORIZATION, format!("Bearer {}", token).parse().unwrap());
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", token).parse().unwrap(),
+        );
         headers
     }
     #[tokio::test]
@@ -1015,28 +1261,109 @@ mod auth_route_tests {
         let state = Arc::new(AppState {
             home_node: RwLock::new(ClubHomeNode::new("auth-route-test", 0.0)),
             service_gate: RwLock::new(home_node::ServiceApprovalGate::new()),
-            sessions: std::sync::Mutex::new(home_node::sessions::SessionStore::open(":memory:").unwrap()),
+            sessions: std::sync::Mutex::new(
+                home_node::sessions::SessionStore::open(":memory:").unwrap(),
+            ),
             telemetry_tx,
             sysinfo_state: std::sync::Mutex::new(sysinfo::System::new()),
             components_state: std::sync::Mutex::new(sysinfo::Components::new()),
         });
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-        let alice = state.sessions.lock().unwrap().issue("did:atlantis:alice", now, now+3600).unwrap().0;
-        let bob = state.sessions.lock().unwrap().issue("did:atlantis:bob", now, now+3600).unwrap().0;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let alice = state
+            .sessions
+            .lock()
+            .unwrap()
+            .issue("did:atlantis:alice", now, now + 3600)
+            .unwrap()
+            .0;
+        let bob = state
+            .sessions
+            .lock()
+            .unwrap()
+            .issue("did:atlantis:bob", now, now + 3600)
+            .unwrap()
+            .0;
         let wallet = atlantis_protocol::PearlEnclaveIdentity::from_label("route-wallet");
-        let address = wallet.did().strip_prefix("did:atlantis:").unwrap().to_string();
-        let request = || IssueWalletChallengeRequest { principal_did:"did:atlantis:alice".into(), wallet_pubkey_hex:address.clone(), ttl_s:None };
-        assert_eq!(post_auth_issue_challenge(State(state.clone()), HeaderMap::new(), Json(request())).await.unwrap_err().0, StatusCode::UNAUTHORIZED);
-        assert_eq!(post_auth_issue_challenge(State(state.clone()), headers(&bob), Json(request())).await.unwrap_err().0, StatusCode::FORBIDDEN);
-        let challenge = post_auth_issue_challenge(State(state.clone()), headers(&alice), Json(request())).await.unwrap().0;
+        let address = wallet
+            .did()
+            .strip_prefix("did:atlantis:")
+            .unwrap()
+            .to_string();
+        let request = || IssueWalletChallengeRequest {
+            principal_did: "did:atlantis:alice".into(),
+            wallet_pubkey_hex: address.clone(),
+            ttl_s: None,
+        };
+        assert_eq!(
+            post_auth_issue_challenge(State(state.clone()), HeaderMap::new(), Json(request()))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            post_auth_issue_challenge(State(state.clone()), headers(&bob), Json(request()))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let challenge =
+            post_auth_issue_challenge(State(state.clone()), headers(&alice), Json(request()))
+                .await
+                .unwrap()
+                .0;
         use ed25519_dalek::Signer;
-        let signature = atlantis_protocol::bytes_to_hex(&wallet.signing_key().sign(challenge.signing_message().as_bytes()).to_bytes());
-        let link = || LinkSolanaWalletRequest { challenge:challenge.clone(), signature_hex:signature.clone() };
-        assert_eq!(post_auth_link_wallet(State(state.clone()), headers(&bob), Json(link())).await.unwrap_err().0, StatusCode::FORBIDDEN);
-        assert!(post_auth_link_wallet(State(state.clone()), headers(&alice), Json(link())).await.is_ok());
-        assert!(post_auth_link_wallet(State(state.clone()), headers(&alice), Json(link())).await.is_err());
-        assert_eq!(post_auth_logout(State(state.clone()), headers(&alice), Json(LogoutRequest { all_sessions:true })).await.unwrap(), StatusCode::NO_CONTENT);
-        assert_eq!(post_auth_issue_challenge(State(state.clone()), headers(&alice), Json(request())).await.unwrap_err().0, StatusCode::UNAUTHORIZED);
-        assert_eq!(authenticate_session(&state, &headers(&bob)).unwrap(), "did:atlantis:bob");
+        let signature = atlantis_protocol::bytes_to_hex(
+            &wallet
+                .signing_key()
+                .sign(challenge.signing_message().as_bytes())
+                .to_bytes(),
+        );
+        let link = || LinkSolanaWalletRequest {
+            challenge: challenge.clone(),
+            signature_hex: signature.clone(),
+        };
+        assert_eq!(
+            post_auth_link_wallet(State(state.clone()), headers(&bob), Json(link()))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert!(
+            post_auth_link_wallet(State(state.clone()), headers(&alice), Json(link()))
+                .await
+                .is_ok()
+        );
+        assert!(
+            post_auth_link_wallet(State(state.clone()), headers(&alice), Json(link()))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            post_auth_logout(
+                State(state.clone()),
+                headers(&alice),
+                Json(LogoutRequest { all_sessions: true })
+            )
+            .await
+            .unwrap(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            post_auth_issue_challenge(State(state.clone()), headers(&alice), Json(request()))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            authenticate_session(&state, &headers(&bob)).unwrap(),
+            "did:atlantis:bob"
+        );
     }
 }

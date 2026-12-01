@@ -207,7 +207,10 @@ fn main() {
         println!("   Trigger        : {:?}", packet.trigger);
         println!("   RF Frequency   : 915.0 MHz (LoRaWAN)");
         println!("   Payload Nonce  : #{}", packet.packet_nonce);
-        println!("   Radio Packet   : {} bytes", packet.to_radio_bytes().unwrap().len());
+        println!(
+            "   Radio Packet   : {} bytes",
+            packet.to_radio_bytes().unwrap().len()
+        );
         println!("   Discord Webhook Payload generated successfully.");
     }
 }
@@ -249,12 +252,8 @@ mod tests {
         sentry.add_authorized_ble_device("AA:BB:CC:11:22:33");
 
         // Owner present in vehicle, car started
-        let alert = sentry.evaluate_sensor_tick(
-            1.2,
-            false,
-            true,
-            &["AA:BB:CC:11:22:33".to_string()],
-        );
+        let alert =
+            sentry.evaluate_sensor_tick(1.2, false, true, &["AA:BB:CC:11:22:33".to_string()]);
         assert!(alert.is_none());
     }
 
