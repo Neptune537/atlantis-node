@@ -5,10 +5,7 @@
 
 pub mod htlc_geofence;
 pub mod oracle_verification;
-pub mod oracle_verification;
 pub mod temporal_anchor;
-pub mod temporal_anchor;
-pub mod temporal_trust;
 pub mod temporal_trust;
 pub mod transport;
 

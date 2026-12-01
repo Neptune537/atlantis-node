@@ -24,11 +24,6 @@ pub mod floor_one;
 pub mod kuroshio_server;
 pub mod sessions;
 pub use app_baseline_merge::*;
-pub mod car_sentry;
-pub use car_sentry::*;
-pub mod floor_one;
-pub mod kuroshio_server;
-pub mod sessions;
 pub mod studio_room_service;
 pub use studio_room_service::*;
 pub mod founding_guild;
@@ -746,11 +741,7 @@ impl GoogleJwksVerifier {
 
     /// Deterministically verifies a Google or Apple ID OIDC JWT token and derives the user's
     /// stable `did:atlantis:<hex>` principal and session token.
-    pub fn verify_and_bind_jwt(
-        &self,
-        jwt_token: &str,
-        current_time_s: Option<u64>,
-    ) -> Result<VerifiedAtlantisSession, String> {
+    pub fn verify_and_bind_jwt(&self, jwt_token: &str) -> Result<VerifiedAtlantisSession, String> {
         self.verify_and_bind_jwt_at(jwt_token, None)
     }
 
@@ -1419,7 +1410,7 @@ mod tests {
             "not-a-live-credential-signature",
         ]
         .join(".");
-        assert!(verifier.verify_and_bind_jwt(forged).is_err());
+        assert!(verifier.verify_and_bind_jwt(&forged).is_err());
         let wallet = PearlEnclaveIdentity::from_label("wallet-security-test");
         let address = wallet
             .did()
