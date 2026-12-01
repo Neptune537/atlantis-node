@@ -2138,12 +2138,27 @@ mod auth_route_tests {
     #[tokio::test]
     async fn wallet_routes_enforce_two_account_ownership_and_logout() {
         let (telemetry_tx, _) = broadcast::channel(1);
+        let key_vault = Arc::new(home_node::network_vault::NetworkKeyVault::new(
+            "/tmp/atlantis-auth-route-test",
+            "auth-route-test",
+        ));
         let state = Arc::new(AppState {
             home_node: RwLock::new(ClubHomeNode::new("auth-route-test", 0.0)),
             service_gate: RwLock::new(home_node::ServiceApprovalGate::new()),
             sessions: std::sync::Mutex::new(
                 home_node::sessions::SessionStore::open(":memory:").unwrap(),
             ),
+            founding_guild: std::sync::Mutex::new(
+                home_node::founding_guild::FoundingGuildStore::open_in_memory().unwrap(),
+            ),
+            founding_guild_campaign_id: home_node::founding_guild::default_campaign_id(),
+            founding_guild_approved_issuers: Vec::new(),
+            key_vault: Arc::clone(&key_vault),
+            maps_gateway: Arc::new(home_node::maps_gateway::MapsRenderGateway::new(
+                "/tmp/atlantis-auth-route-test",
+                Arc::clone(&key_vault),
+            )),
+            lora_gate: RwLock::new(home_node::car_sentry::LoraMeshSecurityGate::new([0u8; 32])),
             telemetry_tx,
             sysinfo_state: std::sync::Mutex::new(sysinfo::System::new()),
             components_state: std::sync::Mutex::new(sysinfo::Components::new()),

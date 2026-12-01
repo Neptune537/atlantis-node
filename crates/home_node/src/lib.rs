@@ -744,7 +744,6 @@ impl GoogleJwksVerifier {
     pub fn verify_and_bind_jwt(
         &self,
         jwt_token: &str,
-        current_time_s: Option<u64>,
     ) -> Result<VerifiedAtlantisSession, String> {
         self.verify_and_bind_jwt_at(jwt_token, None)
     }
@@ -1414,7 +1413,7 @@ mod tests {
             "not-a-live-credential-signature",
         ]
         .join(".");
-        assert!(verifier.verify_and_bind_jwt(forged).is_err());
+        assert!(verifier.verify_and_bind_jwt(&forged).is_err());
         let wallet = PearlEnclaveIdentity::from_label("wallet-security-test");
         let address = wallet
             .did()
