@@ -78,7 +78,8 @@ impl JsonFieldStreamDecoder {
 
     /// Feeds an incoming token or wire chunk and returns any decoded text deltas for the target field.
     pub fn push_chunk(&mut self, chunk: &str) -> String {
-        if chunk.is_empty() || (self.mode == DecoderMode::Done && !self.fields_completed.is_empty()) {
+        if chunk.is_empty() || (self.mode == DecoderMode::Done && !self.fields_completed.is_empty())
+        {
             return String::new();
         }
 

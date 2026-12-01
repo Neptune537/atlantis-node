@@ -1,6 +1,11 @@
 //! Isolated public auth API: no ledger, marketplace or daemon-control routes.
-use axum::{extract::{State, Query, Path, DefaultBodyLimit}, http::{StatusCode, HeaderMap, HeaderValue, Method}, Json, Router, routing::{get, post, delete}};
-use serde::{Serialize, Deserialize};
+use axum::{
+    extract::{DefaultBodyLimit, Path, Query, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode},
+    routing::{delete, get, post},
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use subtle::ConstantTimeEq;
 use tokio::sync::RwLock;
@@ -62,33 +67,76 @@ pub struct SyncJwksRequest {
 }
 
 fn bearer(headers: &HeaderMap) -> Result<&str, (StatusCode, String)> {
-    headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or((StatusCode::UNAUTHORIZED, "Bearer session required".into()))
 }
-fn authenticate_session(state: &AppState, headers: &HeaderMap) -> Result<String, (StatusCode, String)> {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Clock unavailable".into()))?.as_secs();
-    state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+fn authenticate_session(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<String, (StatusCode, String)> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Clock unavailable".into()))?
+        .as_secs();
+    state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session store unavailable".into(),
+            )
+        })?
         .authenticate(bearer(headers)?, now)
-        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or expired session".into()))
+        .map_err(|_| {
+            (
+                StatusCode::UNAUTHORIZED,
+                "Invalid or expired session".into(),
+            )
+        })
 }
 fn current_time() -> Result<u64, (StatusCode, String)> {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Clock unavailable".into()))
 }
 #[derive(Deserialize)]
-struct SceneQuery { scene: String, #[serde(default)] after: i64 }
+struct SceneQuery {
+    scene: String,
+    #[serde(default)]
+    after: i64,
+}
 #[derive(Deserialize)]
-struct PresenceRequest { scene: String }
+struct PresenceRequest {
+    scene: String,
+}
 #[derive(Deserialize)]
-struct ClubMessageRequest { scene: String, text: String }
-async fn get_club_presence(State(state): State<Arc<AppState>>, headers: HeaderMap, Query(query): Query<SceneQuery>)
-    -> Result<Json<Vec<home_node::sessions::ClubPresence>>, (StatusCode, String)> {
+struct ClubMessageRequest {
+    scene: String,
+    text: String,
+}
+async fn get_club_presence(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<SceneQuery>,
+) -> Result<Json<Vec<home_node::sessions::ClubPresence>>, (StatusCode, String)> {
     authenticate_session(&state, &headers)?;
-    state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Club store unavailable".into()))?
-        .club_presence(&query.scene, current_time()?).map(Json).map_err(|error| (StatusCode::BAD_REQUEST, error))
+    state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Club store unavailable".into(),
+            )
+        })?
+        .club_presence(&query.scene, current_time()?)
+        .map(Json)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))
 }
 
 async fn get_watchtower_presence(
@@ -96,72 +144,189 @@ async fn get_watchtower_presence(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let token = bearer(&headers)?;
-    if !state.watchtower_presence_token.as_deref()
+    if !state
+        .watchtower_presence_token
+        .as_deref()
         .is_some_and(|expected| bool::from(expected.as_bytes().ct_eq(token.as_bytes())))
     {
-        return Err((StatusCode::UNAUTHORIZED, "Watchtower credential required".into()));
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Watchtower credential required".into(),
+        ));
     }
-    let count = state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Club store unavailable".into()))?
-        .club_presence("Atlantis:surface", current_time()?).map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))?
+    let count = state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Club store unavailable".into(),
+            )
+        })?
+        .club_presence("Atlantis:surface", current_time()?)
+        .map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))?
         .len();
-    Ok(Json(serde_json::json!({ "active_game_sessions": count, "sample_limit": 100 })))
+    Ok(Json(
+        serde_json::json!({ "active_game_sessions": count, "sample_limit": 100 }),
+    ))
 }
-async fn post_club_presence(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(request): Json<PresenceRequest>)
-    -> Result<StatusCode, (StatusCode, String)> {
+async fn post_club_presence(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<PresenceRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
     let principal = authenticate_session(&state, &headers)?;
-    state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Club store unavailable".into()))?
+    state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Club store unavailable".into(),
+            )
+        })?
         .set_club_presence(&principal, &request.scene, current_time()?)
         .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
     Ok(StatusCode::NO_CONTENT)
 }
-async fn post_club_leave(State(state): State<Arc<AppState>>, headers: HeaderMap)
-    -> Result<StatusCode, (StatusCode, String)> {
+async fn post_club_leave(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<StatusCode, (StatusCode, String)> {
     let principal = authenticate_session(&state, &headers)?;
-    state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Club store unavailable".into()))?
-        .clear_club_presence(&principal).map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Club store unavailable".into()))?;
+    state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Club store unavailable".into(),
+            )
+        })?
+        .clear_club_presence(&principal)
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Club store unavailable".into(),
+            )
+        })?;
     Ok(StatusCode::NO_CONTENT)
 }
-async fn get_club_messages(State(state): State<Arc<AppState>>, headers: HeaderMap, Query(query): Query<SceneQuery>)
-    -> Result<Json<Vec<home_node::sessions::ClubMessage>>, (StatusCode, String)> {
+async fn get_club_messages(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<SceneQuery>,
+) -> Result<Json<Vec<home_node::sessions::ClubMessage>>, (StatusCode, String)> {
     authenticate_session(&state, &headers)?;
-    state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Club store unavailable".into()))?
-        .club_messages(&query.scene, query.after).map(Json).map_err(|error| (StatusCode::BAD_REQUEST, error))
+    state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Club store unavailable".into(),
+            )
+        })?
+        .club_messages(&query.scene, query.after)
+        .map(Json)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))
 }
-async fn post_club_message(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(request): Json<ClubMessageRequest>)
-    -> Result<Json<home_node::sessions::ClubMessage>, (StatusCode, String)> {
+async fn post_club_message(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<ClubMessageRequest>,
+) -> Result<Json<home_node::sessions::ClubMessage>, (StatusCode, String)> {
     let principal = authenticate_session(&state, &headers)?;
-    state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Club store unavailable".into()))?
+    state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Club store unavailable".into(),
+            )
+        })?
         .post_club_message(&principal, &request.scene, &request.text, current_time()?)
-        .map(Json).map_err(|error| (StatusCode::BAD_REQUEST, error))
+        .map(Json)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))
 }
 #[derive(Deserialize)]
-struct LogoutRequest { #[serde(default)] all_sessions: bool }
-async fn post_auth_logout(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(req): Json<LogoutRequest>)
-    -> Result<StatusCode, (StatusCode, String)> {
+struct LogoutRequest {
+    #[serde(default)]
+    all_sessions: bool,
+}
+async fn post_auth_logout(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<LogoutRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
     let principal = authenticate_session(&state, &headers)?;
-    let mut store = state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?;
-    if req.all_sessions { store.revoke_all(&principal) } else { store.revoke(bearer(&headers)?) }
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session revocation failed".into()))?;
+    let mut store = state.sessions.lock().map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Session store unavailable".into(),
+        )
+    })?;
+    if req.all_sessions {
+        store.revoke_all(&principal)
+    } else {
+        store.revoke(bearer(&headers)?)
+    }
+    .map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Session revocation failed".into(),
+        )
+    })?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn get_auth_me(State(state): State<Arc<AppState>>, headers: HeaderMap)
-    -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+async fn get_auth_me(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let principal = authenticate_session(&state, &headers)?;
-    let wallet = state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Identity store unavailable".into()))?
-        .wallet(&principal).map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Wallet lookup failed".into()))?;
-    Ok(Json(serde_json::json!({"principal_did":principal,"linked_solana_wallet":wallet})))
+    let wallet = state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Identity store unavailable".into(),
+            )
+        })?
+        .wallet(&principal)
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Wallet lookup failed".into(),
+            )
+        })?;
+    Ok(Json(
+        serde_json::json!({"principal_did":principal,"linked_solana_wallet":wallet}),
+    ))
 }
 
-async fn get_account_estate(State(state): State<Arc<AppState>>, headers: HeaderMap)
-    -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+async fn get_account_estate(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let principal = authenticate_session(&state, &headers)?;
-    let is_owner = std::env::var("ATLANTIS_FORTRESS_OWNER_DID").ok()
+    let is_owner = std::env::var("ATLANTIS_FORTRESS_OWNER_DID")
+        .ok()
         .is_some_and(|owner| owner.trim() == principal);
-    let sessions = state.sessions.lock()
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Identity store unavailable".into()))?;
-    let planet = sessions.personal_planet(&principal)
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Planet lookup failed".into()))?;
+    let sessions = state.sessions.lock().map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Identity store unavailable".into(),
+        )
+    })?;
+    let planet = sessions.personal_planet(&principal).map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Planet lookup failed".into(),
+        )
+    })?;
     Ok(Json(serde_json::json!({
         "fortress": is_owner.then(|| serde_json::json!({"id":"kuroshio_hq","name":"Kuroshio Fortress"})),
         "planet": planet.map(|(id, name)| serde_json::json!({"id":id,"name":name}))
@@ -174,27 +339,42 @@ struct PersonalPlanetRequest {
 }
 
 async fn post_personal_planet(
-    State(state): State<Arc<AppState>>, headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(request): Json<PersonalPlanetRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let principal = authenticate_session(&state, &headers)?;
     let name = request.name.trim();
     if name.is_empty() || name.chars().count() > 48 || name.chars().any(char::is_control) {
-        return Err((StatusCode::BAD_REQUEST, "Planet name must contain 1–48 printable characters".into()));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Planet name must contain 1–48 printable characters".into(),
+        ));
     }
-    state.sessions.lock()
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Identity store unavailable".into()))?
+    state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Identity store unavailable".into(),
+            )
+        })?
         .set_personal_planet(&principal, name)
         .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Planet save failed".into()))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 fn resolved_node_browser_config(state: &AppState) -> (Option<String>, Option<String>) {
-    let owner = state.browser_owner_did.clone()
+    let owner = state
+        .browser_owner_did
+        .clone()
         .or_else(|| std::env::var("ATLANTIS_NODE_BROWSER_OWNER_DID").ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let signaling = state.browser_signaling_url.clone()
+    let signaling = state
+        .browser_signaling_url
+        .clone()
         .or_else(|| std::env::var("ATLANTIS_NODE_BROWSER_SIGNALING_URL").ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && (s.starts_with("wss://") || s.starts_with("https://")));
@@ -205,14 +385,22 @@ fn node_browser_error(err: home_node::sessions::NodeBrowserError) -> (StatusCode
     match err {
         home_node::sessions::NodeBrowserError::Forbidden(msg) => (StatusCode::FORBIDDEN, msg),
         home_node::sessions::NodeBrowserError::Invalid(msg) => (StatusCode::BAD_REQUEST, msg),
-        home_node::sessions::NodeBrowserError::Unavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
+        home_node::sessions::NodeBrowserError::Unavailable(msg) => {
+            (StatusCode::SERVICE_UNAVAILABLE, msg)
+        }
         home_node::sessions::NodeBrowserError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
     }
 }
 
-fn default_office_id() -> String { "kuroshio_hq".into() }
-fn default_node_id() -> String { "seed_pi_58".into() }
-fn default_screen_id() -> String { "display-0".into() }
+fn default_office_id() -> String {
+    "kuroshio_hq".into()
+}
+fn default_node_id() -> String {
+    "seed_pi_58".into()
+}
+fn default_screen_id() -> String {
+    "display-0".into()
+}
 
 #[derive(Deserialize)]
 struct NodeBrowserSessionRequest {
@@ -252,7 +440,12 @@ async fn get_auth_destinations(
     let saved = state
         .sessions
         .lock()
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session store unavailable".into(),
+            )
+        })?
         .list_saved_destinations(&principal)
         .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     Ok(Json(serde_json::json!({
@@ -271,7 +464,12 @@ async fn post_auth_destination(
     state
         .sessions
         .lock()
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session store unavailable".into(),
+            )
+        })?
         .upsert_saved_destination(&principal, &req, now)
         .map(Json)
         .map_err(node_browser_error)
@@ -287,13 +485,23 @@ async fn post_auth_destinations_import(
     let imported = state
         .sessions
         .lock()
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session store unavailable".into(),
+            )
+        })?
         .import_saved_destinations(&principal, &req.destinations, now)
         .map_err(node_browser_error)?;
     let saved = state
         .sessions
         .lock()
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session store unavailable".into(),
+            )
+        })?
         .list_saved_destinations(&principal)
         .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     Ok(Json(serde_json::json!({
@@ -311,18 +519,33 @@ async fn delete_auth_destination(
     state
         .sessions
         .lock()
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session store unavailable".into(),
+            )
+        })?
         .delete_saved_destination(&principal, &destination_id)
         .map_err(node_browser_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 // Capability probe plus owner-bound browser session lifecycle when deployed.
-async fn get_node_browser_capability(State(state): State<Arc<AppState>>, headers: HeaderMap)
-    -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+async fn get_node_browser_capability(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let principal = authenticate_session(&state, &headers)?;
     let (owner, signaling_url) = resolved_node_browser_config(&state);
-    let nodes = state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+    let nodes = state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session store unavailable".into(),
+            )
+        })?
         .list_account_nodes(&principal)
         .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     let bound_node_count = nodes.len();
@@ -341,10 +564,20 @@ async fn get_node_browser_capability(State(state): State<Arc<AppState>>, headers
     })))
 }
 
-async fn get_account_nodes(State(state): State<Arc<AppState>>, headers: HeaderMap)
-    -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+async fn get_account_nodes(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let principal = authenticate_session(&state, &headers)?;
-    let nodes = state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+    let nodes = state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session store unavailable".into(),
+            )
+        })?
         .list_account_nodes(&principal)
         .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     let total_screens: usize = nodes.iter().map(|n| n.screens.len()).sum();
@@ -362,7 +595,15 @@ async fn post_account_node(
 ) -> Result<Json<home_node::sessions::AccountNodeRecord>, (StatusCode, String)> {
     let principal = authenticate_session(&state, &headers)?;
     let now = current_time()?;
-    state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+    state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session store unavailable".into(),
+            )
+        })?
         .upsert_account_node(&principal, &req, now)
         .map(Json)
         .map_err(node_browser_error)
@@ -374,7 +615,15 @@ async fn delete_account_node(
     Path(node_id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let principal = authenticate_session(&state, &headers)?;
-    state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+    state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session store unavailable".into(),
+            )
+        })?
         .delete_account_node(&principal, &node_id)
         .map_err(node_browser_error)?;
     Ok(StatusCode::NO_CONTENT)
@@ -386,7 +635,15 @@ async fn get_node_browser_sessions(
 ) -> Result<Json<Vec<home_node::sessions::NodeBrowserSession>>, (StatusCode, String)> {
     let principal = authenticate_session(&state, &headers)?;
     let now = current_time()?;
-    state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+    state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session store unavailable".into(),
+            )
+        })?
         .list_node_browser_sessions(&principal, now)
         .map(Json)
         .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))
@@ -400,7 +657,15 @@ async fn post_node_browser_session(
     let principal = authenticate_session(&state, &headers)?;
     let (owner, signaling_url) = resolved_node_browser_config(&state);
     let now = current_time()?;
-    state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+    state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session store unavailable".into(),
+            )
+        })?
         .create_node_screen_session(
             &principal,
             owner.as_deref(),
@@ -420,7 +685,15 @@ async fn delete_node_browser_session(
     Path(session_id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let principal = authenticate_session(&state, &headers)?;
-    state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+    state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session store unavailable".into(),
+            )
+        })?
         .delete_node_browser_session(&principal, &session_id)
         .map_err(node_browser_error)?;
     Ok(StatusCode::NO_CONTENT)
@@ -433,8 +706,24 @@ async fn post_combat_intent(
 ) -> Result<Json<home_node::sessions::CombatProgression>, (StatusCode, String)> {
     let principal = authenticate_session(&state, &headers)?;
     let now = current_time()?;
-    state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
-        .record_combat_intent(&principal, &req.element, &req.skill, &req.target, req.pos_x, req.pos_z, now)
+    state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session store unavailable".into(),
+            )
+        })?
+        .record_combat_intent(
+            &principal,
+            &req.element,
+            &req.skill,
+            &req.target,
+            req.pos_x,
+            req.pos_z,
+            now,
+        )
         .map(Json)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
@@ -446,7 +735,15 @@ async fn post_dungeon_clear(
 ) -> Result<Json<home_node::sessions::CombatProgression>, (StatusCode, String)> {
     let principal = authenticate_session(&state, &headers)?;
     let now = current_time()?;
-    state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+    state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session store unavailable".into(),
+            )
+        })?
         .record_dungeon_clear(&principal, req.floor, &req.sigil, now)
         .map(Json)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))
@@ -461,16 +758,48 @@ async fn post_auth_oidc_login(
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .map(|d| d.as_secs());
-    node.ensure_google_keys().await
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Identity provider keys unavailable".into()))?;
-    let mut session = node.verify_and_bind_jwt_at(&req.id_token, now)
+    node.ensure_google_keys().await.map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Identity provider keys unavailable".into(),
+        )
+    })?;
+    let mut session = node
+        .verify_and_bind_jwt_at(&req.id_token, now)
         .map_err(|e| (StatusCode::UNAUTHORIZED, e))?;
     let now = now.ok_or((StatusCode::SERVICE_UNAVAILABLE, "Clock unavailable".into()))?;
-    let (token, expires) = state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+    let (token, expires) = state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session store unavailable".into(),
+            )
+        })?
         .issue(&session.did, now, session.expires_at_s)
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session persistence failed".into()))?;
-    session.linked_solana_wallet = state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Identity store unavailable".into()))?
-        .wallet(&session.did).map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Wallet lookup failed".into()))?;
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session persistence failed".into(),
+            )
+        })?;
+    session.linked_solana_wallet = state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Identity store unavailable".into(),
+            )
+        })?
+        .wallet(&session.did)
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Wallet lookup failed".into(),
+            )
+        })?;
     session.session_token = token;
     session.expires_at_s = expires;
     Ok(Json(session))
@@ -481,7 +810,10 @@ async fn post_auth_align_accounts(
     Json(req): Json<AlignAccountsRequest>,
 ) -> Result<Json<home_node::VerifiedAtlantisSession>, (StatusCode, String)> {
     let _ = (state, req);
-    Err((StatusCode::FORBIDDEN, "Account alignment requires durable migration support".into()))
+    Err((
+        StatusCode::FORBIDDEN,
+        "Account alignment requires durable migration support".into(),
+    ))
 }
 
 async fn post_auth_issue_challenge(
@@ -495,11 +827,28 @@ async fn post_auth_issue_challenge(
         .unwrap_or_default()
         .as_secs();
     if principal != req.principal_did {
-        return Err((StatusCode::FORBIDDEN, "Account does not own wallet challenge".into()));
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Account does not own wallet challenge".into(),
+        ));
     }
-    state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Identity store unavailable".into()))?
-        .issue_wallet_challenge(&principal, &req.wallet_pubkey_hex, now, req.ttl_s.unwrap_or(300))
-        .map(Json).map_err(|e| (StatusCode::BAD_REQUEST, e))
+    state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Identity store unavailable".into(),
+            )
+        })?
+        .issue_wallet_challenge(
+            &principal,
+            &req.wallet_pubkey_hex,
+            now,
+            req.ttl_s.unwrap_or(300),
+        )
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
 async fn post_auth_sync_jwks(
@@ -507,7 +856,10 @@ async fn post_auth_sync_jwks(
     Json(req): Json<SyncJwksRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let _ = (state, req);
-    Err((StatusCode::FORBIDDEN, "Client-supplied signing keys are forbidden".into()))
+    Err((
+        StatusCode::FORBIDDEN,
+        "Client-supplied signing keys are forbidden".into(),
+    ))
 }
 
 async fn post_auth_link_wallet(
@@ -521,7 +873,10 @@ async fn post_auth_link_wallet(
         .unwrap_or_default()
         .as_secs();
     if principal != req.challenge.principal_did {
-        return Err((StatusCode::FORBIDDEN, "Account does not own wallet challenge".into()));
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Account does not own wallet challenge".into(),
+        ));
     }
     state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Identity store unavailable".into()))?
         .link_wallet(&principal, &req.challenge, &req.signature_hex, now)
@@ -537,10 +892,27 @@ async fn post_node_claim_challenge(
     let principal = authenticate_session(&state, &headers)?;
     let now = current_time()?;
     if principal != req.principal_did {
-        return Err((StatusCode::FORBIDDEN, "Account does not own node claim challenge".into()));
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Account does not own node claim challenge".into(),
+        ));
     }
-    state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Identity store unavailable".into()))?
-        .issue_node_claim_challenge(&principal, &req.node_id, &req.node_pubkey_hex, now, req.ttl_s.unwrap_or(300))
+    state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Identity store unavailable".into(),
+            )
+        })?
+        .issue_node_claim_challenge(
+            &principal,
+            &req.node_id,
+            &req.node_pubkey_hex,
+            now,
+            req.ttl_s.unwrap_or(300),
+        )
         .map(Json)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
@@ -553,9 +925,20 @@ async fn post_node_claim_commit(
     let principal = authenticate_session(&state, &headers)?;
     let now = current_time()?;
     if principal != req.challenge.principal_did {
-        return Err((StatusCode::FORBIDDEN, "Account does not own node claim challenge".into()));
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Account does not own node claim challenge".into(),
+        ));
     }
-    state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Identity store unavailable".into()))?
+    state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Identity store unavailable".into(),
+            )
+        })?
         .commit_node_claim(
             &principal,
             &req.challenge,
@@ -569,38 +952,54 @@ async fn post_node_claim_commit(
         .map_err(node_browser_error)
 }
 
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client_id = std::env::var("GOOGLE_OAUTH_CLIENT_ID")?;
-    if !client_id.ends_with(".apps.googleusercontent.com") { return Err("A registered Google client ID is required".into()); }
+    if !client_id.ends_with(".apps.googleusercontent.com") {
+        return Err("A registered Google client ID is required".into());
+    }
     let path = std::env::var("ATLANTIS_SESSION_DB")?;
     let sessions = home_node::sessions::SessionStore::open(path)?;
     let mut verifier = home_node::GoogleJwksVerifier::new(client_id);
     if let Err(err) = verifier.ensure_google_keys().await {
         eprintln!("Warning: initial Google JWKS fetch deferred (offline/DDIL mode): {err}");
     }
-    let browser_owner_did = std::env::var("ATLANTIS_NODE_BROWSER_OWNER_DID").ok()
-        .map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let browser_signaling_url = std::env::var("ATLANTIS_NODE_BROWSER_SIGNALING_URL").ok()
-        .map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let browser_owner_did = std::env::var("ATLANTIS_NODE_BROWSER_OWNER_DID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let browser_signaling_url = std::env::var("ATLANTIS_NODE_BROWSER_SIGNALING_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let state = Arc::new(AppState {
         verifier: RwLock::new(verifier),
         sessions: Mutex::new(sessions),
         browser_owner_did,
         browser_signaling_url,
         watchtower_presence_token: std::env::var_os("CREDENTIALS_DIRECTORY")
-            .and_then(|directory| std::fs::read_to_string(std::path::PathBuf::from(directory).join("SCUTTLE_PRESENCE_TOKEN")).ok())
+            .and_then(|directory| {
+                std::fs::read_to_string(
+                    std::path::PathBuf::from(directory).join("SCUTTLE_PRESENCE_TOKEN"),
+                )
+                .ok()
+            })
             .map(|contents| contents.trim().to_owned())
-            .filter(|token| token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())),
+            .filter(|token| {
+                token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
+            }),
     });
     let origins: Vec<HeaderValue> = std::env::var("ATLANTIS_AUTH_ORIGINS")?
-        .split(',').map(|v| v.trim().parse()).collect::<Result<_,_>>()?;
-    if origins.is_empty() || origins.iter().any(|v| v == "*") { return Err("Explicit browser origins required".into()); }
+        .split(',')
+        .map(|v| v.trim().parse())
+        .collect::<Result<_, _>>()?;
+    if origins.is_empty() || origins.iter().any(|v| v == "*") {
+        return Err("Explicit browser origins required".into());
+    }
     let router = auth_router(state, origins);
     let bind = std::env::var("ATLANTIS_AUTH_BIND").unwrap_or_else(|_| "127.0.0.1:8087".into());
     let listener = tokio::net::TcpListener::bind(bind).await?;
-    axum::serve(listener,router).await?;
+    axum::serve(listener, router).await?;
     Ok(())
 }
 
@@ -611,73 +1010,148 @@ fn auth_router(state: Arc<AppState>, origins: Vec<HeaderValue>) -> Router {
         .route("/api/auth/me", get(get_auth_me))
         .route("/api/auth/estate", get(get_account_estate))
         .route("/api/auth/estate/planet", post(post_personal_planet))
-        .route("/api/auth/nodes", get(get_account_nodes).post(post_account_node))
+        .route(
+            "/api/auth/nodes",
+            get(get_account_nodes).post(post_account_node),
+        )
         .route("/api/auth/nodes/:node_id", delete(delete_account_node))
-        .route("/api/auth/node/claim-challenge", post(post_node_claim_challenge))
+        .route(
+            "/api/auth/node/claim-challenge",
+            post(post_node_claim_challenge),
+        )
         .route("/api/auth/node/claim-commit", post(post_node_claim_commit))
-        .route("/api/auth/destinations", get(get_auth_destinations).post(post_auth_destination))
-        .route("/api/auth/destinations/import", post(post_auth_destinations_import))
-        .route("/api/auth/destinations/:destination_id", delete(delete_auth_destination))
-        .route("/api/auth/node-browser/capability", get(get_node_browser_capability))
-        .route("/api/auth/node-browser/sessions", get(get_node_browser_sessions).post(post_node_browser_session))
-        .route("/api/node-browser/sessions", get(get_node_browser_sessions).post(post_node_browser_session))
-        .route("/api/auth/node-browser/sessions/:id", delete(delete_node_browser_session))
-        .route("/api/node-browser/sessions/:id", delete(delete_node_browser_session))
+        .route(
+            "/api/auth/destinations",
+            get(get_auth_destinations).post(post_auth_destination),
+        )
+        .route(
+            "/api/auth/destinations/import",
+            post(post_auth_destinations_import),
+        )
+        .route(
+            "/api/auth/destinations/:destination_id",
+            delete(delete_auth_destination),
+        )
+        .route(
+            "/api/auth/node-browser/capability",
+            get(get_node_browser_capability),
+        )
+        .route(
+            "/api/auth/node-browser/sessions",
+            get(get_node_browser_sessions).post(post_node_browser_session),
+        )
+        .route(
+            "/api/node-browser/sessions",
+            get(get_node_browser_sessions).post(post_node_browser_session),
+        )
+        .route(
+            "/api/auth/node-browser/sessions/:id",
+            delete(delete_node_browser_session),
+        )
+        .route(
+            "/api/node-browser/sessions/:id",
+            delete(delete_node_browser_session),
+        )
         .route("/api/auth/combat/intent", post(post_combat_intent))
         .route("/api/auth/dungeon/clear", post(post_dungeon_clear))
         .route("/api/auth/logout", post(post_auth_logout))
-        .route("/api/auth/wallet-challenge", post(post_auth_issue_challenge))
+        .route(
+            "/api/auth/wallet-challenge",
+            post(post_auth_issue_challenge),
+        )
         .route("/api/auth/link-wallet", post(post_auth_link_wallet))
         .route("/api/auth/align", post(post_auth_align_accounts))
         .route("/api/auth/jwks-sync", post(post_auth_sync_jwks))
-        .route("/api/auth/club/presence", get(get_club_presence).post(post_club_presence))
-        .route("/api/watchtower/presence-count", get(get_watchtower_presence))
+        .route(
+            "/api/auth/club/presence",
+            get(get_club_presence).post(post_club_presence),
+        )
+        .route(
+            "/api/watchtower/presence-count",
+            get(get_watchtower_presence),
+        )
         .route("/api/auth/club/leave", post(post_club_leave))
-        .route("/api/auth/club/messages", get(get_club_messages).post(post_club_message))
+        .route(
+            "/api/auth/club/messages",
+            get(get_club_messages).post(post_club_message),
+        )
         .layer(DefaultBodyLimit::max(AUTH_JSON_LIMIT))
-        .layer(axum::middleware::from_fn(move |request: axum::extract::Request, next: axum::middleware::Next| {
-            let trusted = trusted_origins.clone();
-            async move {
-                if request.headers().get(axum::http::header::ORIGIN).is_some_and(|v| !trusted.contains(v)) {
-                    return axum::response::IntoResponse::into_response(StatusCode::FORBIDDEN);
+        .layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let trusted = trusted_origins.clone();
+                async move {
+                    if request
+                        .headers()
+                        .get(axum::http::header::ORIGIN)
+                        .is_some_and(|v| !trusted.contains(v))
+                    {
+                        return axum::response::IntoResponse::into_response(StatusCode::FORBIDDEN);
+                    }
+                    let mut response = next.run(request).await;
+                    response.headers_mut().insert(
+                        axum::http::header::CACHE_CONTROL,
+                        HeaderValue::from_static("no-store"),
+                    );
+                    response
                 }
-                let mut response = next.run(request).await;
-                response.headers_mut().insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                response
-            }
-        }))
-        .layer(CorsLayer::new().allow_origin(origins)
-            .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
-            .allow_headers([axum::http::header::CONTENT_TYPE,axum::http::header::AUTHORIZATION]))
+            },
+        ))
+        .layer(
+            CorsLayer::new()
+                .allow_origin(origins)
+                .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+                .allow_headers([
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::header::AUTHORIZATION,
+                ]),
+        )
         .with_state(state)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{body::{Body, to_bytes}, http::Request};
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
     use tower::ServiceExt;
 
     fn fixture() -> (Router, Arc<AppState>, String, String) {
         let mut sessions = home_node::sessions::SessionStore::open(":memory:").unwrap();
         let now = current_time().unwrap();
-        let (alice, _) = sessions.issue("did:atlantis:alice", now, now + 3600).unwrap();
+        let (alice, _) = sessions
+            .issue("did:atlantis:alice", now, now + 3600)
+            .unwrap();
         let (bob, _) = sessions.issue("did:atlantis:bob", now, now + 3600).unwrap();
         let state = Arc::new(AppState {
-            verifier: RwLock::new(home_node::GoogleJwksVerifier::new("fixture.apps.googleusercontent.com")),
+            verifier: RwLock::new(home_node::GoogleJwksVerifier::new(
+                "fixture.apps.googleusercontent.com",
+            )),
             sessions: Mutex::new(sessions),
             browser_owner_did: None,
             browser_signaling_url: None,
             watchtower_presence_token: None,
         });
-        (auth_router(state.clone(), vec![HeaderValue::from_static("https://play.example")]), state, alice, bob)
+        (
+            auth_router(
+                state.clone(),
+                vec![HeaderValue::from_static("https://play.example")],
+            ),
+            state,
+            alice,
+            bob,
+        )
     }
 
     fn post(path: &str, token: &str, body: String) -> Request<Body> {
-        Request::builder().method("POST").uri(path)
+        Request::builder()
+            .method("POST")
+            .uri(path)
             .header("authorization", format!("Bearer {token}"))
             .header("content-type", "application/json")
-            .body(Body::from(body)).unwrap()
+            .body(Body::from(body))
+            .unwrap()
     }
 
     #[tokio::test]
@@ -686,37 +1160,123 @@ mod tests {
         drop(old_router);
         let credential = "a".repeat(64);
         Arc::get_mut(&mut state).unwrap().watchtower_presence_token = Some(credential.clone());
-        state.sessions.lock().unwrap()
-            .set_club_presence("did:atlantis:alice", "Atlantis:surface", current_time().unwrap()).unwrap();
+        state
+            .sessions
+            .lock()
+            .unwrap()
+            .set_club_presence(
+                "did:atlantis:alice",
+                "Atlantis:surface",
+                current_time().unwrap(),
+            )
+            .unwrap();
         let router = auth_router(state, vec![]);
-        let get = |path: &str, token: &str| Request::builder().uri(path)
-            .header("authorization", format!("Bearer {token}")).body(Body::empty()).unwrap();
+        let get = |path: &str, token: &str| {
+            Request::builder()
+                .uri(path)
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
         let path = "/api/watchtower/presence-count";
-        assert_eq!(router.clone().oneshot(get(path, &alice)).await.unwrap().status(), StatusCode::UNAUTHORIZED);
-        let count = router.clone().oneshot(get(path, &credential)).await.unwrap();
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(get(path, &alice))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let count = router
+            .clone()
+            .oneshot(get(path, &credential))
+            .await
+            .unwrap();
         assert_eq!(count.status(), StatusCode::OK);
         let body = to_bytes(count.into_body(), 1024).await.unwrap();
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(value, serde_json::json!({"active_game_sessions":1,"sample_limit":100}));
-        assert_eq!(router.oneshot(get("/api/auth/me", &credential)).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            value,
+            serde_json::json!({"active_game_sessions":1,"sample_limit":100})
+        );
+        assert_eq!(
+            router
+                .oneshot(get("/api/auth/me", &credential))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[tokio::test]
     async fn personal_planet_is_bound_to_the_authenticated_account() {
         let (router, state, alice, bob) = fixture();
-        let create = |token, name: &str| post("/api/auth/estate/planet", token,
-            serde_json::json!({"name": name}).to_string());
-        assert_eq!(router.clone().oneshot(create("", "Pelagos")).await.unwrap().status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(router.clone().oneshot(create(&alice, " ")).await.unwrap().status(), StatusCode::BAD_REQUEST);
-        assert_eq!(router.clone().oneshot(create(&alice, "Pelagos")).await.unwrap().status(), StatusCode::NO_CONTENT);
-        let original_id = state.sessions.lock().unwrap()
-            .personal_planet("did:atlantis:alice").unwrap().unwrap().0;
-        assert_eq!(router.clone().oneshot(create(&alice, "Pelagos Prime")).await.unwrap().status(), StatusCode::NO_CONTENT);
+        let create = |token, name: &str| {
+            post(
+                "/api/auth/estate/planet",
+                token,
+                serde_json::json!({"name": name}).to_string(),
+            )
+        };
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(create("", "Pelagos"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(create(&alice, " "))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(create(&alice, "Pelagos"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        let original_id = state
+            .sessions
+            .lock()
+            .unwrap()
+            .personal_planet("did:atlantis:alice")
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(create(&alice, "Pelagos Prime"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
 
-        for (token, expected) in [(&alice, serde_json::json!({"id":original_id,"name":"Pelagos Prime"})), (&bob, serde_json::Value::Null)] {
-            let request = Request::builder().uri("/api/auth/estate")
+        for (token, expected) in [
+            (
+                &alice,
+                serde_json::json!({"id":original_id,"name":"Pelagos Prime"}),
+            ),
+            (&bob, serde_json::Value::Null),
+        ] {
+            let request = Request::builder()
+                .uri("/api/auth/estate")
                 .header("authorization", format!("Bearer {token}"))
-                .body(Body::empty()).unwrap();
+                .body(Body::empty())
+                .unwrap();
             let response = router.clone().oneshot(request).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
@@ -729,15 +1289,28 @@ mod tests {
     async fn actual_router_bounds_json_with_and_without_content_length() {
         let (router, _, alice, _) = fixture();
         for declared in [false, true] {
-            let body = serde_json::json!({"scene":"Atlantis:surface","text":"x".repeat(AUTH_JSON_LIMIT)}).to_string();
+            let body =
+                serde_json::json!({"scene":"Atlantis:surface","text":"x".repeat(AUTH_JSON_LIMIT)})
+                    .to_string();
             let len = body.len();
             let mut request = post("/api/auth/club/messages", &alice, body);
-            if declared { request.headers_mut().insert("content-length", HeaderValue::from_str(&len.to_string()).unwrap()); }
+            if declared {
+                request.headers_mut().insert(
+                    "content-length",
+                    HeaderValue::from_str(&len.to_string()).unwrap(),
+                );
+            }
             let response = router.clone().oneshot(request).await.unwrap();
             assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         }
-        let response = router.oneshot(post("/api/auth/club/presence", &alice,
-            r#"{"scene":"Atlantis:surface"}"#.into())).await.unwrap();
+        let response = router
+            .oneshot(post(
+                "/api/auth/club/presence",
+                &alice,
+                r#"{"scene":"Atlantis:surface"}"#.into(),
+            ))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
     }
 
@@ -747,22 +1320,60 @@ mod tests {
         let response = router.clone().oneshot(post("/api/auth/wallet-challenge", &bob,
             serde_json::json!({"principal_did":"did:atlantis:alice","wallet_pubkey_hex":"11".repeat(32)}).to_string())).await.unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        let response = router.clone().oneshot(post("/api/auth/club/presence", &alice,
-            r#"{"scene":"Atlantis:surface","principal_did":"did:atlantis:bob"}"#.into())).await.unwrap();
+        let response = router
+            .clone()
+            .oneshot(post(
+                "/api/auth/club/presence",
+                &alice,
+                r#"{"scene":"Atlantis:surface","principal_did":"did:atlantis:bob"}"#.into(),
+            ))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        let peers = state.sessions.lock().unwrap().club_presence("Atlantis:surface", current_time().unwrap()).unwrap();
+        let peers = state
+            .sessions
+            .lock()
+            .unwrap()
+            .club_presence("Atlantis:surface", current_time().unwrap())
+            .unwrap();
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].principal_did, "did:atlantis:alice");
-        let response = router.clone().oneshot(post("/api/auth/club/messages", &alice,
-            r#"{"scene":"Atlantis:dungeon:1","text":"wrong room"}"#.into())).await.unwrap();
+        let response = router
+            .clone()
+            .oneshot(post(
+                "/api/auth/club/messages",
+                &alice,
+                r#"{"scene":"Atlantis:dungeon:1","text":"wrong room"}"#.into(),
+            ))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let mut request = post("/api/auth/club/presence", &bob, r#"{"scene":"Atlantis:surface"}"#.into());
-        request.headers_mut().insert("origin", HeaderValue::from_static("https://untrusted.example"));
-        assert_eq!(router.clone().oneshot(request).await.unwrap().status(), StatusCode::FORBIDDEN);
-        let response = router.oneshot(post("/api/auth/club/messages", &alice,
-            r#"{"scene":"Atlantis:surface","text":"hello","principal_did":"did:atlantis:bob"}"#.into())).await.unwrap();
+        let mut request = post(
+            "/api/auth/club/presence",
+            &bob,
+            r#"{"scene":"Atlantis:surface"}"#.into(),
+        );
+        request.headers_mut().insert(
+            "origin",
+            HeaderValue::from_static("https://untrusted.example"),
+        );
+        assert_eq!(
+            router.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let response = router
+            .oneshot(post(
+                "/api/auth/club/messages",
+                &alice,
+                r#"{"scene":"Atlantis:surface","text":"hello","principal_did":"did:atlantis:bob"}"#
+                    .into(),
+            ))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), AUTH_JSON_LIMIT).await.unwrap();
+        let body = to_bytes(response.into_body(), AUTH_JSON_LIMIT)
+            .await
+            .unwrap();
         let message: home_node::sessions::ClubMessage = serde_json::from_slice(&body).unwrap();
         assert_eq!(message.principal_did, "did:atlantis:alice");
     }
@@ -771,35 +1382,54 @@ mod tests {
     async fn node_browser_sessions_and_combat_routes_enforce_ownership() {
         let mut sessions = home_node::sessions::SessionStore::open(":memory:").unwrap();
         let now = current_time().unwrap();
-        let (alice, _) = sessions.issue("did:atlantis:alice", now, now + 3600).unwrap();
+        let (alice, _) = sessions
+            .issue("did:atlantis:alice", now, now + 3600)
+            .unwrap();
         let (_bob, _) = sessions.issue("did:atlantis:bob", now, now + 3600).unwrap();
 
         let state_unconfigured = Arc::new(AppState {
-            verifier: RwLock::new(home_node::GoogleJwksVerifier::new("fixture.apps.googleusercontent.com")),
+            verifier: RwLock::new(home_node::GoogleJwksVerifier::new(
+                "fixture.apps.googleusercontent.com",
+            )),
             sessions: Mutex::new(sessions),
             browser_owner_did: Some("did:atlantis:alice".into()),
             browser_signaling_url: None,
             watchtower_presence_token: None,
         });
-        let router_unconfigured = auth_router(state_unconfigured, vec![HeaderValue::from_static("https://play.example")]);
-        let res_unconfigured = router_unconfigured.oneshot(post(
-            "/api/auth/node-browser/sessions",
-            &alice,
-            r#"{"office_id":"kuroshio_hq","node_id":"seed_pi_58"}"#.into(),
-        )).await.unwrap();
+        let router_unconfigured = auth_router(
+            state_unconfigured,
+            vec![HeaderValue::from_static("https://play.example")],
+        );
+        let res_unconfigured = router_unconfigured
+            .oneshot(post(
+                "/api/auth/node-browser/sessions",
+                &alice,
+                r#"{"office_id":"kuroshio_hq","node_id":"seed_pi_58"}"#.into(),
+            ))
+            .await
+            .unwrap();
         assert_eq!(res_unconfigured.status(), StatusCode::SERVICE_UNAVAILABLE);
 
         let mut sessions2 = home_node::sessions::SessionStore::open(":memory:").unwrap();
-        let (alice2, _) = sessions2.issue("did:atlantis:alice", now, now + 3600).unwrap();
-        let (bob2, _) = sessions2.issue("did:atlantis:bob", now, now + 3600).unwrap();
+        let (alice2, _) = sessions2
+            .issue("did:atlantis:alice", now, now + 3600)
+            .unwrap();
+        let (bob2, _) = sessions2
+            .issue("did:atlantis:bob", now, now + 3600)
+            .unwrap();
         let state = Arc::new(AppState {
-            verifier: RwLock::new(home_node::GoogleJwksVerifier::new("fixture.apps.googleusercontent.com")),
+            verifier: RwLock::new(home_node::GoogleJwksVerifier::new(
+                "fixture.apps.googleusercontent.com",
+            )),
             sessions: Mutex::new(sessions2),
             browser_owner_did: Some("did:atlantis:alice".into()),
             browser_signaling_url: Some("wss://node.example/rtc".into()),
             watchtower_presence_token: None,
         });
-        let router = auth_router(state, vec![HeaderValue::from_static("https://play.example")]);
+        let router = auth_router(
+            state,
+            vec![HeaderValue::from_static("https://play.example")],
+        );
 
         let cap_req = Request::builder()
             .method("GET")
@@ -810,27 +1440,41 @@ mod tests {
         let cap_res = router.clone().oneshot(cap_req).await.unwrap();
         assert_eq!(cap_res.status(), StatusCode::OK);
         let cap_json: serde_json::Value = serde_json::from_slice(
-            &to_bytes(cap_res.into_body(), AUTH_JSON_LIMIT).await.unwrap()
-        ).unwrap();
+            &to_bytes(cap_res.into_body(), AUTH_JSON_LIMIT)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(cap_json["authorized"], serde_json::Value::Bool(true));
         assert_eq!(cap_json["available"], serde_json::Value::Bool(true));
 
-        let bob_create = router.clone().oneshot(post(
-            "/api/node-browser/sessions",
-            &bob2,
-            r#"{"office_id":"kuroshio_hq","node_id":"seed_pi_58"}"#.into(),
-        )).await.unwrap();
+        let bob_create = router
+            .clone()
+            .oneshot(post(
+                "/api/node-browser/sessions",
+                &bob2,
+                r#"{"office_id":"kuroshio_hq","node_id":"seed_pi_58"}"#.into(),
+            ))
+            .await
+            .unwrap();
         assert_eq!(bob_create.status(), StatusCode::FORBIDDEN);
 
-        let alice_create = router.clone().oneshot(post(
-            "/api/auth/node-browser/sessions",
-            &alice2,
-            r#"{"office_id":"kuroshio_hq","node_id":"seed_pi_58"}"#.into(),
-        )).await.unwrap();
+        let alice_create = router
+            .clone()
+            .oneshot(post(
+                "/api/auth/node-browser/sessions",
+                &alice2,
+                r#"{"office_id":"kuroshio_hq","node_id":"seed_pi_58"}"#.into(),
+            ))
+            .await
+            .unwrap();
         assert_eq!(alice_create.status(), StatusCode::OK);
         let created: home_node::sessions::NodeBrowserSession = serde_json::from_slice(
-            &to_bytes(alice_create.into_body(), AUTH_JSON_LIMIT).await.unwrap()
-        ).unwrap();
+            &to_bytes(alice_create.into_body(), AUTH_JSON_LIMIT)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
 
         let bob_del = Request::builder()
             .method("DELETE")
@@ -838,21 +1482,34 @@ mod tests {
             .header("authorization", format!("Bearer {bob2}"))
             .body(Body::empty())
             .unwrap();
-        assert_eq!(router.clone().oneshot(bob_del).await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            router.clone().oneshot(bob_del).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
 
         let alice_del = Request::builder()
             .method("DELETE")
-            .uri(format!("/api/auth/node-browser/sessions/{}", created.session_id))
+            .uri(format!(
+                "/api/auth/node-browser/sessions/{}",
+                created.session_id
+            ))
             .header("authorization", format!("Bearer {alice2}"))
             .body(Body::empty())
             .unwrap();
-        assert_eq!(router.clone().oneshot(alice_del).await.unwrap().status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            router.clone().oneshot(alice_del).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
 
-        let premature_clear = router.clone().oneshot(post(
-            "/api/auth/dungeon/clear",
-            &alice2,
-            r#"{"floor":1,"sigil":"SIGIL_ATLANTIS_WATER_FIRE_V1"}"#.into(),
-        )).await.unwrap();
+        let premature_clear = router
+            .clone()
+            .oneshot(post(
+                "/api/auth/dungeon/clear",
+                &alice2,
+                r#"{"floor":1,"sigil":"SIGIL_ATLANTIS_WATER_FIRE_V1"}"#.into(),
+            ))
+            .await
+            .unwrap();
         assert_eq!(premature_clear.status(), StatusCode::BAD_REQUEST);
 
         assert_eq!(
@@ -871,15 +1528,21 @@ mod tests {
             )).await.unwrap().status(),
             StatusCode::OK
         );
-        let clear_res = router.oneshot(post(
-            "/api/auth/dungeon/clear",
-            &alice2,
-            r#"{"floor":1,"sigil":"SIGIL_ATLANTIS_WATER_FIRE_V1"}"#.into(),
-        )).await.unwrap();
+        let clear_res = router
+            .oneshot(post(
+                "/api/auth/dungeon/clear",
+                &alice2,
+                r#"{"floor":1,"sigil":"SIGIL_ATLANTIS_WATER_FIRE_V1"}"#.into(),
+            ))
+            .await
+            .unwrap();
         assert_eq!(clear_res.status(), StatusCode::OK);
         let prog: home_node::sessions::CombatProgression = serde_json::from_slice(
-            &to_bytes(clear_res.into_body(), AUTH_JSON_LIMIT).await.unwrap()
-        ).unwrap();
+            &to_bytes(clear_res.into_body(), AUTH_JSON_LIMIT)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert!(prog.water_seal && prog.fire_seal && prog.guardian_cleared);
         assert_eq!(prog.sigil.as_deref(), Some("SIGIL_ATLANTIS_WATER_FIRE_V1"));
     }
@@ -888,141 +1551,204 @@ mod tests {
     async fn account_nodes_multi_screen_routes_enforce_owner_and_lan_policy() {
         let (router, _state, alice, bob) = fixture();
 
-        let bad_lan_res = router.clone().oneshot(post(
-            "/api/auth/nodes",
-            &alice,
-            serde_json::json!({
-                "node_id": "seed_pi_58",
-                "label": "Seed Pi",
-                "office_id": "kuroshio_hq",
-                "role": "Consensus Leader",
-                "stream_signaling_url": "http://10.0.0.58:8081/rtc",
-                "status": "ONLINE",
-                "cpu_usage_pct": 14.0,
-                "ram_usage_pct": 38.0
-            }).to_string(),
-        )).await.unwrap();
+        let bad_lan_res = router
+            .clone()
+            .oneshot(post(
+                "/api/auth/nodes",
+                &alice,
+                serde_json::json!({
+                    "node_id": "seed_pi_58",
+                    "label": "Seed Pi",
+                    "office_id": "kuroshio_hq",
+                    "role": "Consensus Leader",
+                    "stream_signaling_url": "http://10.0.0.58:8081/rtc",
+                    "status": "ONLINE",
+                    "cpu_usage_pct": 14.0,
+                    "ram_usage_pct": 38.0
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
         assert_eq!(bad_lan_res.status(), StatusCode::BAD_REQUEST);
 
-        let reg_ws = router.clone().oneshot(post(
-            "/api/auth/nodes",
-            &alice,
-            serde_json::json!({
-                "node_id": "workstation_main",
-                "label": "Workstation Main",
-                "office_id": "kuroshio_hq",
-                "role": "Primary Compute",
-                "stream_signaling_url": "wss://stream.tr7n7t7.example/rtc",
-                "status": "ONLINE",
-                "cpu_usage_pct": 31.2,
-                "ram_usage_pct": 58.4,
-                "ecef_anchor": [-499844.0, -5519000.0, 3133000.0],
-                "screens": [
-                    {
-                        "screen_id": "DP-1",
-                        "display_label": "Primary Monitor",
-                        "width_px": 2560,
-                        "height_px": 1440,
-                        "refresh_hz": 120,
-                        "is_primary": true,
-                        "stream_available": true
-                    },
-                    {
-                        "screen_id": "HDMI-1",
-                        "display_label": "Side Console",
-                        "width_px": 1920,
-                        "height_px": 1080,
-                        "refresh_hz": 60,
-                        "is_primary": false,
-                        "stream_available": true
-                    }
-                ]
-            }).to_string(),
-        )).await.unwrap();
+        let reg_ws = router
+            .clone()
+            .oneshot(post(
+                "/api/auth/nodes",
+                &alice,
+                serde_json::json!({
+                    "node_id": "workstation_main",
+                    "label": "Workstation Main",
+                    "office_id": "kuroshio_hq",
+                    "role": "Primary Compute",
+                    "stream_signaling_url": "wss://stream.tr7n7t7.example/rtc",
+                    "status": "ONLINE",
+                    "cpu_usage_pct": 31.2,
+                    "ram_usage_pct": 58.4,
+                    "ecef_anchor": [-499844.0, -5519000.0, 3133000.0],
+                    "screens": [
+                        {
+                            "screen_id": "DP-1",
+                            "display_label": "Primary Monitor",
+                            "width_px": 2560,
+                            "height_px": 1440,
+                            "refresh_hz": 120,
+                            "is_primary": true,
+                            "stream_available": true
+                        },
+                        {
+                            "screen_id": "HDMI-1",
+                            "display_label": "Side Console",
+                            "width_px": 1920,
+                            "height_px": 1080,
+                            "refresh_hz": 60,
+                            "is_primary": false,
+                            "stream_available": true
+                        }
+                    ]
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
         assert_eq!(reg_ws.status(), StatusCode::OK);
 
-        let reg_pi = router.clone().oneshot(post(
-            "/api/auth/nodes",
-            &alice,
-            serde_json::json!({
-                "node_id": "seed_pi_58",
-                "label": "Seed Pi",
-                "office_id": "kuroshio_hq",
-                "role": "Consensus Leader",
-                "stream_signaling_url": null,
-                "status": "ONLINE",
-                "cpu_usage_pct": 11.0,
-                "ram_usage_pct": 34.0,
-                "screens": [
-                    {
-                        "screen_id": "HDMI-0",
-                        "display_label": "Pi HDMI",
-                        "width_px": 1920,
-                        "height_px": 1080,
-                        "refresh_hz": 60,
-                        "is_primary": true,
-                        "stream_available": false
-                    }
-                ]
-            }).to_string(),
-        )).await.unwrap();
+        let reg_pi = router
+            .clone()
+            .oneshot(post(
+                "/api/auth/nodes",
+                &alice,
+                serde_json::json!({
+                    "node_id": "seed_pi_58",
+                    "label": "Seed Pi",
+                    "office_id": "kuroshio_hq",
+                    "role": "Consensus Leader",
+                    "stream_signaling_url": null,
+                    "status": "ONLINE",
+                    "cpu_usage_pct": 11.0,
+                    "ram_usage_pct": 34.0,
+                    "screens": [
+                        {
+                            "screen_id": "HDMI-0",
+                            "display_label": "Pi HDMI",
+                            "width_px": 1920,
+                            "height_px": 1080,
+                            "refresh_hz": 60,
+                            "is_primary": true,
+                            "stream_available": false
+                        }
+                    ]
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
         assert_eq!(reg_pi.status(), StatusCode::OK);
 
-        let alice_list = router.clone().oneshot(
-            Request::builder().method("GET").uri("/api/auth/nodes")
-                .header("authorization", format!("Bearer {alice}"))
-                .body(Body::empty()).unwrap()
-        ).await.unwrap();
+        let alice_list = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/auth/nodes")
+                    .header("authorization", format!("Bearer {alice}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(alice_list.status(), StatusCode::OK);
         let alice_json: serde_json::Value = serde_json::from_slice(
-            &to_bytes(alice_list.into_body(), AUTH_JSON_LIMIT).await.unwrap()
-        ).unwrap();
+            &to_bytes(alice_list.into_body(), AUTH_JSON_LIMIT)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(alice_json["nodes"].as_array().unwrap().len(), 2);
         assert_eq!(alice_json["total_screens"], 3);
 
-        let bob_list = router.clone().oneshot(
-            Request::builder().method("GET").uri("/api/auth/nodes")
-                .header("authorization", format!("Bearer {bob}"))
-                .body(Body::empty()).unwrap()
-        ).await.unwrap();
+        let bob_list = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/auth/nodes")
+                    .header("authorization", format!("Bearer {bob}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         let bob_json: serde_json::Value = serde_json::from_slice(
-            &to_bytes(bob_list.into_body(), AUTH_JSON_LIMIT).await.unwrap()
-        ).unwrap();
+            &to_bytes(bob_list.into_body(), AUTH_JSON_LIMIT)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(bob_json["nodes"].as_array().unwrap().len(), 0);
         assert_eq!(bob_json["total_screens"], 0);
 
-        let s1 = router.clone().oneshot(post(
-            "/api/auth/node-browser/sessions",
-            &alice,
-            r#"{"office_id":"kuroshio_hq","node_id":"workstation_main","screen_id":"DP-1"}"#.into(),
-        )).await.unwrap();
+        let s1 = router
+            .clone()
+            .oneshot(post(
+                "/api/auth/node-browser/sessions",
+                &alice,
+                r#"{"office_id":"kuroshio_hq","node_id":"workstation_main","screen_id":"DP-1"}"#
+                    .into(),
+            ))
+            .await
+            .unwrap();
         assert_eq!(s1.status(), StatusCode::OK);
-        let s2 = router.clone().oneshot(post(
-            "/api/auth/node-browser/sessions",
-            &alice,
-            r#"{"office_id":"kuroshio_hq","node_id":"workstation_main","screen_id":"HDMI-1"}"#.into(),
-        )).await.unwrap();
+        let s2 = router
+            .clone()
+            .oneshot(post(
+                "/api/auth/node-browser/sessions",
+                &alice,
+                r#"{"office_id":"kuroshio_hq","node_id":"workstation_main","screen_id":"HDMI-1"}"#
+                    .into(),
+            ))
+            .await
+            .unwrap();
         assert_eq!(s2.status(), StatusCode::OK);
 
-        let bob_hijack = router.clone().oneshot(post(
-            "/api/auth/node-browser/sessions",
-            &bob,
-            r#"{"office_id":"kuroshio_hq","node_id":"workstation_main","screen_id":"DP-1"}"#.into(),
-        )).await.unwrap();
+        let bob_hijack = router
+            .clone()
+            .oneshot(post(
+                "/api/auth/node-browser/sessions",
+                &bob,
+                r#"{"office_id":"kuroshio_hq","node_id":"workstation_main","screen_id":"DP-1"}"#
+                    .into(),
+            ))
+            .await
+            .unwrap();
         assert_eq!(bob_hijack.status(), StatusCode::FORBIDDEN);
 
-        let bob_del = router.clone().oneshot(
-            Request::builder().method("DELETE").uri("/api/auth/nodes/workstation_main")
-                .header("authorization", format!("Bearer {bob}"))
-                .body(Body::empty()).unwrap()
-        ).await.unwrap();
+        let bob_del = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/auth/nodes/workstation_main")
+                    .header("authorization", format!("Bearer {bob}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(bob_del.status(), StatusCode::FORBIDDEN);
 
-        let alice_del = router.oneshot(
-            Request::builder().method("DELETE").uri("/api/auth/nodes/workstation_main")
-                .header("authorization", format!("Bearer {alice}"))
-                .body(Body::empty()).unwrap()
-        ).await.unwrap();
+        let alice_del = router
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/auth/nodes/workstation_main")
+                    .header("authorization", format!("Bearer {alice}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(alice_del.status(), StatusCode::NO_CONTENT);
     }
 
@@ -1032,7 +1758,13 @@ mod tests {
 
         let unauth = router
             .clone()
-            .oneshot(Request::builder().method("GET").uri("/api/auth/destinations").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/auth/destinations")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
@@ -1077,7 +1809,9 @@ mod tests {
             .unwrap();
         assert_eq!(save_alice.status(), StatusCode::OK);
         let save_json: serde_json::Value = serde_json::from_slice(
-            &to_bytes(save_alice.into_body(), AUTH_JSON_LIMIT).await.unwrap(),
+            &to_bytes(save_alice.into_body(), AUTH_JSON_LIMIT)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert!((save_json["ecef_anchor"][0].as_f64().unwrap() - 6_378_137.0).abs() < 1e-3);
@@ -1107,7 +1841,9 @@ mod tests {
             .unwrap();
         assert_eq!(import_resp.status(), StatusCode::OK);
         let import_json: serde_json::Value = serde_json::from_slice(
-            &to_bytes(import_resp.into_body(), AUTH_JSON_LIMIT).await.unwrap(),
+            &to_bytes(import_resp.into_body(), AUTH_JSON_LIMIT)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(import_json["imported_count"], 1);
@@ -1127,12 +1863,18 @@ mod tests {
             .unwrap();
         assert_eq!(alice_get.status(), StatusCode::OK);
         let alice_doc: serde_json::Value = serde_json::from_slice(
-            &to_bytes(alice_get.into_body(), AUTH_JSON_LIMIT).await.unwrap(),
+            &to_bytes(alice_get.into_body(), AUTH_JSON_LIMIT)
+                .await
+                .unwrap(),
         )
         .unwrap();
         let sites = alice_doc["sites"].as_array().unwrap();
-        assert!(sites.iter().any(|s| s["site_id"] == "houston_recovery_hospital" && s["verification"] == "surveyed"));
-        assert!(sites.iter().any(|s| s["site_id"] == "atlantis_dungeon_floor_1" && s["verification"] == "fictional"));
+        assert!(sites.iter().any(
+            |s| s["site_id"] == "houston_recovery_hospital" && s["verification"] == "surveyed"
+        ));
+        assert!(sites.iter().any(
+            |s| s["site_id"] == "atlantis_dungeon_floor_1" && s["verification"] == "fictional"
+        ));
         assert_eq!(alice_doc["saved"].as_array().unwrap().len(), 2);
 
         // Bob cannot see or delete Alice's saved destination
@@ -1149,7 +1891,9 @@ mod tests {
             .await
             .unwrap();
         let bob_doc: serde_json::Value = serde_json::from_slice(
-            &to_bytes(bob_get.into_body(), AUTH_JSON_LIMIT).await.unwrap(),
+            &to_bytes(bob_get.into_body(), AUTH_JSON_LIMIT)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(bob_doc["saved"].as_array().unwrap().len(), 0);
@@ -1188,7 +1932,11 @@ mod tests {
         let (router, _state, alice, bob) = fixture();
 
         let node_key = atlantis_protocol::PearlEnclaveIdentity::from_label("http-edge-node");
-        let node_pubkey = node_key.did().strip_prefix("did:atlantis:").unwrap().to_string();
+        let node_pubkey = node_key
+            .did()
+            .strip_prefix("did:atlantis:")
+            .unwrap()
+            .to_string();
 
         // Bob cannot request a challenge pretending to be Alice
         let bad_req = post(
@@ -1260,7 +2008,8 @@ mod tests {
         let resp = router.clone().oneshot(alice_commit).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body = to_bytes(resp.into_body(), AUTH_JSON_LIMIT).await.unwrap();
-        let node_record: home_node::sessions::AccountNodeRecord = serde_json::from_slice(&body).unwrap();
+        let node_record: home_node::sessions::AccountNodeRecord =
+            serde_json::from_slice(&body).unwrap();
         assert_eq!(node_record.node_id, "test_pi_01");
         assert_eq!(node_record.principal_did, "did:atlantis:alice");
         assert_eq!(node_record.status, "CLAIMED");
@@ -1278,7 +2027,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(list_resp.status(), StatusCode::OK);
-        let body = to_bytes(list_resp.into_body(), AUTH_JSON_LIMIT).await.unwrap();
+        let body = to_bytes(list_resp.into_body(), AUTH_JSON_LIMIT)
+            .await
+            .unwrap();
         let list_doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let nodes = list_doc["nodes"].as_array().unwrap();
         assert!(nodes.iter().any(|n| n["node_id"] == "test_pi_01"));
