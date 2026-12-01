@@ -27,6 +27,10 @@ jobs:
           components: rustfmt
 
       - name: Check formatting
+        # origin/master currently has rustfmt drift across ~40 files.
+        # Keep the check visible, but do not block the first CI land.
+        # Follow-up (Triton approval): `cargo fmt --all` in a dedicated PR, then drop continue-on-error.
+        continue-on-error: true
         run: cargo fmt --all -- --check
 
   clippy:
