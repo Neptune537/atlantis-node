@@ -43,8 +43,12 @@ fn eligibility_paths_idempotency_and_rejections() {
     let club_hb = Uuid::new_v4();
     let club_sf = Uuid::new_v4();
     let club_other = Uuid::new_v4();
-    let recipient_a = PearlEnclaveIdentity::from_label("founder-alice").did().to_string();
-    let recipient_b = PearlEnclaveIdentity::from_label("founder-bob").did().to_string();
+    let recipient_a = PearlEnclaveIdentity::from_label("founder-alice")
+        .did()
+        .to_string();
+    let recipient_b = PearlEnclaveIdentity::from_label("founder-bob")
+        .did()
+        .to_string();
 
     let vault = NetworkKeyVault::new(dir.to_str().unwrap(), "test-atlantis-node");
     let issuer = load_or_init_campaign_identity(&vault, campaign_id).expect("init issuer");
@@ -82,7 +86,14 @@ fn eligibility_paths_idempotency_and_rejections() {
 
     // Repeated issuance returns the exact stored pass
     let pass_hb_repeat = store
-        .issue_pass(&issuer, campaign_id, club_hb, &recipient_a, ev_hb, now_s + 50)
+        .issue_pass(
+            &issuer,
+            campaign_id,
+            club_hb,
+            &recipient_a,
+            ev_hb,
+            now_s + 50,
+        )
         .expect("repeat issuance returns stored pass");
     assert_eq!(pass_hb_repeat, pass_hb);
 
@@ -127,7 +138,14 @@ fn eligibility_paths_idempotency_and_rejections() {
         })
         .unwrap();
     assert!(matches!(
-        store.issue_pass(&issuer, campaign_id, club_other, &recipient_a, ev_stale, now_s),
+        store.issue_pass(
+            &issuer,
+            campaign_id,
+            club_other,
+            &recipient_a,
+            ev_stale,
+            now_s
+        ),
         Err(FoundingGuildError::InvalidEligibility(_))
     ));
 
@@ -150,7 +168,14 @@ fn eligibility_paths_idempotency_and_rejections() {
         })
         .unwrap();
     assert!(matches!(
-        store.issue_pass(&issuer, campaign_id, club_other, &recipient_a, ev_bad_ecef, now_s),
+        store.issue_pass(
+            &issuer,
+            campaign_id,
+            club_other,
+            &recipient_a,
+            ev_bad_ecef,
+            now_s
+        ),
         Err(FoundingGuildError::InvalidEligibility(_))
     ));
 
@@ -279,7 +304,13 @@ async fn concurrent_redemption_restart_retry_and_http_contract() {
     )
     .unwrap();
 
-    for bad_pass in [&tampered, &bad_campaign, &rogue_pass, &wrong_recipient, &expired_pass] {
+    for bad_pass in [
+        &tampered,
+        &bad_campaign,
+        &rogue_pass,
+        &wrong_recipient,
+        &expired_pass,
+    ] {
         let resp = app
             .clone()
             .oneshot(
@@ -423,7 +454,10 @@ async fn concurrent_redemption_restart_retry_and_http_contract() {
             now_s,
         )
         .unwrap();
-    assert!(matches!(direct_outcome, RedemptionOutcome::AlreadyRedeemed(_)));
+    assert!(matches!(
+        direct_outcome,
+        RedemptionOutcome::AlreadyRedeemed(_)
+    ));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

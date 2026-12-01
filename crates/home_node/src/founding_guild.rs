@@ -430,7 +430,15 @@ impl FoundingGuildStore {
                 "SELECT receipt_id, campaign_id, club_id, recipient_did, granted_at_s
                  FROM founding_guild_badges WHERE pass_id=?1",
                 [pass.pass_id.to_string()],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                },
             )
             .optional()
             .map_err(|e| FoundingGuildError::Storage(e.to_string()))?
@@ -560,8 +568,12 @@ pub fn execute_redeem_http(
             StatusCode::OK,
             Json(json!({ "status": "already_redeemed", "receipt": receipt })),
         ),
-        Err(FoundingGuildError::Forbidden(msg)) => (StatusCode::FORBIDDEN, Json(json!({ "error": msg }))),
-        Err(FoundingGuildError::Conflict(msg)) => (StatusCode::CONFLICT, Json(json!({ "error": msg }))),
+        Err(FoundingGuildError::Forbidden(msg)) => {
+            (StatusCode::FORBIDDEN, Json(json!({ "error": msg })))
+        }
+        Err(FoundingGuildError::Conflict(msg)) => {
+            (StatusCode::CONFLICT, Json(json!({ "error": msg })))
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e.to_string() })),

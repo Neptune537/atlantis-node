@@ -18,15 +18,23 @@ pub struct SignalingEnvelope {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
 pub enum SignalingPayload {
-    Offer { sdp: String },
-    Answer { sdp: String },
+    Offer {
+        sdp: String,
+    },
+    Answer {
+        sdp: String,
+    },
     IceCandidate {
         candidate: String,
         sdp_mid: Option<String>,
         sdp_mline_index: Option<u32>,
     },
-    PeerJoined { peer_did: String },
-    PeerLeft { peer_did: String },
+    PeerJoined {
+        peer_did: String,
+    },
+    PeerLeft {
+        peer_did: String,
+    },
 }
 
 /// STUN/TURN server configuration for NAT traversal.
@@ -83,10 +91,22 @@ pub struct ReliableGameAction {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ReliableActionType {
-    PlayCard { card_id: String, target_sector_z: f32 },
-    DeployStructure { structure_type: String, grid_coord: [i32; 2] },
-    TriggerSacrifice { slot_index: u8, target_mana_pool: u32 },
-    EquipItem { slot_index: u8, item_id: String },
+    PlayCard {
+        card_id: String,
+        target_sector_z: f32,
+    },
+    DeployStructure {
+        structure_type: String,
+        grid_coord: [i32; 2],
+    },
+    TriggerSacrifice {
+        slot_index: u8,
+        target_mana_pool: u32,
+    },
+    EquipItem {
+        slot_index: u8,
+        item_id: String,
+    },
 }
 
 /// Client-side 60Hz state reconciler with an 8-frame rollback ring.
@@ -142,6 +162,11 @@ impl StateReconciler {
 
 pub enum ReconciliationResult {
     InterpolateSmooth,
-    RollbackAndReplay { from_tick: u64, target_tick: u64 },
-    HardSnapToState { authoritative_snapshot: SnapshotFrame },
+    RollbackAndReplay {
+        from_tick: u64,
+        target_tick: u64,
+    },
+    HardSnapToState {
+        authoritative_snapshot: SnapshotFrame,
+    },
 }

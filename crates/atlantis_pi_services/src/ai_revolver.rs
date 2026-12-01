@@ -306,9 +306,15 @@ async fn get_models() -> Json<Value> {
         ("grok-4.7".to_string(), "xai"),
         ("grok-4.3".to_string(), "xai"),
         (nvidia_model, "nvidia"),
-        ("nvidia/nemotron-3.5-super-vl-120b-a12b".to_string(), "nvidia"),
+        (
+            "nvidia/nemotron-3.5-super-vl-120b-a12b".to_string(),
+            "nvidia",
+        ),
         (hf_model, "huggingface"),
-        ("Qwen/Qwen3-Coder-30B-A3B-Instruct:cheapest".to_string(), "huggingface"),
+        (
+            "Qwen/Qwen3-Coder-30B-A3B-Instruct:cheapest".to_string(),
+            "huggingface",
+        ),
         ("revolver-auto".to_string(), "kuroshio-revolver"),
         (ollama_model, "ollama-local"),
     ]);
@@ -839,8 +845,8 @@ async fn try_invoke_chamber(
     if chamber.slot_id == "ollama_local" {
         let ollama_url =
             std::env::var("OLLAMA_URL").unwrap_or_else(|_| chamber.endpoint_url.clone());
-        let ollama_model = non_empty_env("OLLAMA_MODEL")
-            .unwrap_or_else(|| chamber.model_name.clone());
+        let ollama_model =
+            non_empty_env("OLLAMA_MODEL").unwrap_or_else(|| chamber.model_name.clone());
         let ollama_body = json!({
             "model": ollama_model,
             "messages": flat_messages,
@@ -866,7 +872,9 @@ async fn try_invoke_chamber(
 
     if chamber.slot_id == "cloudflare_llama" {
         let token = api_key.ok_or((0, "CLOUDFLARE_API_TOKEN not set".to_string()))?;
-        let account_id = resolve_key("CLOUDFLARE_ACCOUNT_ID").await.unwrap_or_default();
+        let account_id = resolve_key("CLOUDFLARE_ACCOUNT_ID")
+            .await
+            .unwrap_or_default();
         if account_id.trim().is_empty() {
             return Err((0, "CLOUDFLARE_ACCOUNT_ID not set".to_string()));
         }
@@ -1211,7 +1219,9 @@ async fn resolve_non_streaming(
     }
 
     // Persistent Google Gemini Free Tier fallback when free-tier chambers are unconfigured or exhausted (Rule 1.4)
-    if let Ok((gemini_text, used_model)) = invoke_gemini_interactions("gemini-3.8-flash", payload).await {
+    if let Ok((gemini_text, used_model)) =
+        invoke_gemini_interactions("gemini-3.8-flash", payload).await
+    {
         return ChatCompletionResponse {
             id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
             object: "chat.completion".to_string(),
@@ -1558,10 +1568,7 @@ mod tests {
             normalize_gemini_model("gemini-2.5-flash"),
             "gemini-3.5-flash-lite"
         );
-        assert_eq!(
-            normalize_gemini_model("gemini-2.5-pro"),
-            "gemini-3.8-flash"
-        );
+        assert_eq!(normalize_gemini_model("gemini-2.5-pro"), "gemini-3.8-flash");
         assert_eq!(
             normalize_gemini_model("gemini-3.5-flash"),
             "gemini-3.6-flash"
@@ -1570,10 +1577,7 @@ mod tests {
             normalize_gemini_model("gemini-2.5-flash-lite"),
             "gemini-2.5-flash-lite"
         );
-        assert_eq!(
-            normalize_gemini_model("gemini-1.5-pro"),
-            "gemini-3.8-flash"
-        );
+        assert_eq!(normalize_gemini_model("gemini-1.5-pro"), "gemini-3.8-flash");
         assert_eq!(normalize_gemini_model("gemini-4-carbon"), "gemini-4-carbon");
         assert_eq!(normalize_gemini_model("gemini-4-argon"), "gemini-4-argon");
     }

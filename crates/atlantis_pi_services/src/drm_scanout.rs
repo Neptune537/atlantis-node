@@ -155,7 +155,13 @@ mod linux_drm {
             desc: desc_buf.as_mut_ptr() as *mut c_char,
         };
 
-        let rc = unsafe { libc::ioctl(fd, DRM_IOCTL_VERSION as _, &mut ver as *mut _ as *mut c_void) };
+        let rc = unsafe {
+            libc::ioctl(
+                fd,
+                DRM_IOCTL_VERSION as _,
+                &mut ver as *mut _ as *mut c_void,
+            )
+        };
         if rc < 0 {
             return ("unknown".into(), "ioctl unavailable".into());
         }
@@ -169,7 +175,11 @@ mod linux_drm {
             .trim_end_matches('\0')
             .to_string();
         (
-            if name.is_empty() { "unknown".into() } else { name },
+            if name.is_empty() {
+                "unknown".into()
+            } else {
+                name
+            },
             desc,
         )
     }
@@ -179,7 +189,13 @@ mod linux_drm {
             capability: cap,
             value: 0,
         };
-        let rc = unsafe { libc::ioctl(fd, DRM_IOCTL_GET_CAP as _, &mut req as *mut _ as *mut c_void) };
+        let rc = unsafe {
+            libc::ioctl(
+                fd,
+                DRM_IOCTL_GET_CAP as _,
+                &mut req as *mut _ as *mut c_void,
+            )
+        };
         rc == 0 && req.value != 0
     }
 
@@ -211,7 +227,10 @@ mod linux_drm {
             .filter_map(|e| {
                 let name = e.file_name().to_string_lossy().to_string();
                 if name.starts_with("card") || name.starts_with("renderD") {
-                    Some((e.path().to_string_lossy().to_string(), name.starts_with("renderD")))
+                    Some((
+                        e.path().to_string_lossy().to_string(),
+                        name.starts_with("renderD"),
+                    ))
                 } else {
                     None
                 }
@@ -260,8 +279,12 @@ mod linux_drm {
         width: u32,
         height: u32,
     ) -> Result<DrmDumbScanoutConfig, String> {
-        let guard = open_drm_fd(card_path, true)
-            .ok_or_else(|| format!("Cannot open DRM node {} (permissions or missing device)", card_path))?;
+        let guard = open_drm_fd(card_path, true).ok_or_else(|| {
+            format!(
+                "Cannot open DRM node {} (permissions or missing device)",
+                card_path
+            )
+        })?;
 
         let mut create = DrmModeCreateDumb {
             height: height.max(64),
@@ -279,7 +302,10 @@ mod linux_drm {
         };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
-            return Err(format!("DRM_IOCTL_MODE_CREATE_DUMB failed on {}: {}", card_path, err));
+            return Err(format!(
+                "DRM_IOCTL_MODE_CREATE_DUMB failed on {}: {}",
+                card_path, err
+            ));
         }
 
         let mut destroy = DrmModeDestroyDumb {
