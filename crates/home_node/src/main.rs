@@ -1732,6 +1732,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let api_router = Router::new()
         .route("/health", get(|| async { axum::Json(serde_json::json!({ "status": "ok", "service": "home_node", "node_id": "atlantis-primary" })) }))
         .route("/api/health", get(|| async { axum::Json(serde_json::json!({ "status": "ok", "service": "home_node", "node_id": "atlantis-primary" })) }))
+        .route("/media/latest_reel.mp4", get(|| async {
+            // Prefer env paths; keep Triton host defaults as last-resort fallbacks for live media.
+            let primary = std::env::var("ATLANTIS_LATEST_REEL_PATH").ok();
+            let fallback = std::env::var("ATLANTIS_FALLBACK_REEL_PATH").ok();
+            let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+            if let Some(p) = primary {
+                candidates.push(std::path::PathBuf::from(p));
+            }
+            if let Some(p) = fallback {
+                candidates.push(std::path::PathBuf::from(p));
+            }
+            if candidates.is_empty() {
+                candidates.push(std::path::PathBuf::from(
+                    "/home/zero/portal_site/media/latest_reel.mp4",
+                ));
+                candidates.push(std::path::PathBuf::from(
+                    "/home/zero/projects/heavenlybound/dist/assets/seraph_character_short.mp4",
+                ));
+            }
+            for path in &candidates {
+                if let Ok(bytes) = tokio::fs::read(path).await {
+                    return axum::response::Response::builder()
+                        .status(axum::http::StatusCode::OK)
+                        .header(axum::http::header::CONTENT_TYPE, "video/mp4")
+                        .header(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                        .header("Cross-Origin-Resource-Policy", "cross-origin")
+                        .body(axum::body::Body::from(bytes))
+                        .unwrap_or_else(|_| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "error").into_response());
+                }
+            }
+            axum::response::Response::builder()
+                .status(axum::http::StatusCode::NOT_FOUND)
+                .body(axum::body::Body::empty())
+                .unwrap_or_else(|_| (axum::http::StatusCode::NOT_FOUND, "not found").into_response())
+        }))
         .route("/api/audit", get(get_audit_report))
         .route("/api/audit/report", get(get_audit_report))
         .route("/api/marketplace/tasks", get(get_marketplace_tasks).post(post_create_task))
