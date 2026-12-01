@@ -227,11 +227,12 @@ fn render_cinema_page(
         let mut strip_cards = String::new();
         for (idx, item) in state.schedule.iter().enumerate() {
             let active_cls = if idx == slot_idx { " is-active" } else { "" };
-            let badge_cls = if item.status.contains("MASTER ROTATION") || item.slot.contains("NOW PLAYING") {
-                "badge-live"
-            } else {
-                "badge-sched"
-            };
+            let badge_cls =
+                if item.status.contains("MASTER ROTATION") || item.slot.contains("NOW PLAYING") {
+                    "badge-live"
+                } else {
+                    "badge-sched"
+                };
             strip_cards.push_str(&format!(
                 r#"<a class="strip-card{active_cls}" href="{base_path}?slot={idx}"><span class="{badge_cls}">{}</span><span class="strip-title">{}</span><span class="strip-slot">{}</span></a>"#,
                 escape_html(&item.slot),
@@ -301,8 +302,7 @@ fn render_cinema_page(
 
     let mut schedule_rows = String::new();
     for (idx, item) in state.schedule.iter().enumerate() {
-        let is_live =
-            item.status.contains("MASTER ROTATION") || item.slot.contains("NOW PLAYING");
+        let is_live = item.status.contains("MASTER ROTATION") || item.slot.contains("NOW PLAYING");
         let is_selected = idx == slot_idx;
         let badge_class = if is_live { "badge-live" } else { "badge-sched" };
         let active_border = if is_selected {
@@ -311,7 +311,11 @@ fn render_cinema_page(
             ""
         };
         let btn_label = if is_selected { "Watching" } else { "Tune In" };
-        let btn_cls = if is_selected { "tune-btn active" } else { "tune-btn" };
+        let btn_cls = if is_selected {
+            "tune-btn active"
+        } else {
+            "tune-btn"
+        };
 
         schedule_rows.push_str(&format!(
             r#"
@@ -490,11 +494,7 @@ async fn get_root_page(
     if let Some(ref portal_dir) = state.portal_site_dir {
         let index_path = portal_dir.join("index.html");
         if let Ok(bytes) = tokio::fs::read(&index_path).await {
-            return (
-                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                bytes,
-            )
-                .into_response();
+            return ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], bytes).into_response();
         }
     }
     get_catalog_page(query, State(state)).await.into_response()
@@ -624,12 +624,16 @@ async fn stream_video(
 
     let mut file = match File::open(&filepath).await {
         Ok(f) => f,
-        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to open video").into_response(),
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to open video").into_response()
+        }
     };
 
     let total_size = match file.metadata().await {
         Ok(m) => m.len(),
-        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Metadata read error").into_response(),
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Metadata read error").into_response()
+        }
     };
 
     let mime = match filepath
@@ -745,13 +749,14 @@ async fn post_downloads(
     std::fs::write(&state.queue_file, json_out)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    info!("[DOWNLOAD QUEUE] Added '{}' -> {}", item.title, item.filename);
+    info!(
+        "[DOWNLOAD QUEUE] Added '{}' -> {}",
+        item.title, item.filename
+    );
     Ok(Json(item))
 }
 
-async fn get_schedule(
-    State(state): State<Arc<MediaState>>,
-) -> Json<Vec<ScheduleItem>> {
+async fn get_schedule(State(state): State<Arc<MediaState>>) -> Json<Vec<ScheduleItem>> {
     Json(state.schedule.clone())
 }
 
@@ -773,9 +778,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|p| p.parse().ok())
         .unwrap_or(8085);
 
-    let media_dir_primary = std::env::var("MEDIA_DIR").unwrap_or_else(|_| {
-        "/run/media/zero/6C20606D20604066/Media/Movies_and_Videos".to_string()
-    });
+    let media_dir_primary = std::env::var("MEDIA_DIR")
+        .unwrap_or_else(|_| "/run/media/zero/6C20606D20604066/Media/Movies_and_Videos".to_string());
     let downloads_dir = PathBuf::from("/home/zero/projects/Kuroshio Gyre/media_service/downloads");
     let _ = std::fs::create_dir_all(&downloads_dir);
 
@@ -804,7 +808,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let app = Router::new()
-        .route("/health", get(|| async { Json(serde_json::json!({ "status": "ok", "service": "cinema_media_service" })) }))
+        .route(
+            "/health",
+            get(|| async {
+                Json(serde_json::json!({ "status": "ok", "service": "cinema_media_service" }))
+            }),
+        )
         .route("/", get(get_root_page))
         .route("/index.html", get(get_root_page))
         .route("/catalog", get(get_catalog_page))
@@ -830,7 +839,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_state(state);
 
     let addr = format!("0.0.0.0:{}", port);
-    info!("tr7n7t7 Sovereign Cinema & Media Service (Rust) listening on http://{}", addr);
+    info!(
+        "tr7n7t7 Sovereign Cinema & Media Service (Rust) listening on http://{}",
+        addr
+    );
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     axum::serve(listener, app).await?;
@@ -856,23 +868,18 @@ mod tests {
     async fn cinema_pages_are_zero_js_and_switch_slots_via_query() {
         let state = test_state();
 
-        let full = get_vip_client_page(
-            Query(CinemaQuery::default()),
-            State(state.clone()),
-        )
-        .await
-        .0;
+        let full = get_vip_client_page(Query(CinemaQuery::default()), State(state.clone()))
+            .await
+            .0;
         assert!(!full.to_ascii_lowercase().contains("<script"));
         assert!(!full.to_ascii_lowercase().contains("onclick="));
         assert!(full.contains("https://vidsrc.to/embed/movie/tt0119137"));
         assert!(full.contains("/tr7n7t7?slot=1"));
 
-        let embed_default = get_embed_viewing_page(
-            Query(CinemaQuery::default()),
-            State(state.clone()),
-        )
-        .await
-        .0;
+        let embed_default =
+            get_embed_viewing_page(Query(CinemaQuery::default()), State(state.clone()))
+                .await
+                .0;
         assert!(!embed_default.to_ascii_lowercase().contains("<script"));
         assert!(!embed_default.to_ascii_lowercase().contains("onclick="));
         assert!(embed_default.contains("https://vidsrc.to/embed/movie/tt0119137"));
@@ -891,12 +898,9 @@ mod tests {
         assert!(!embed_local.to_ascii_lowercase().contains("onclick="));
         assert!(embed_local.contains("/stream/Atlantis%20The%20Lost%20Empire.mkv"));
 
-        let catalog = get_catalog_page(
-            Query(CatalogQuery::default()),
-            State(state),
-        )
-        .await
-        .0;
+        let catalog = get_catalog_page(Query(CatalogQuery::default()), State(state))
+            .await
+            .0;
         assert!(!catalog.to_ascii_lowercase().contains("<script"));
         assert!(!catalog.to_ascii_lowercase().contains("onclick="));
     }

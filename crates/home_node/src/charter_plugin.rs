@@ -6,8 +6,8 @@
 //! to evaluate market consensus, trade signals, and risk assessments.
 
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 use std::collections::HashMap;
+use uuid::Uuid;
 
 /// 5-tier portfolio recommendation rating.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,7 +142,9 @@ impl CharterNodeService {
             generated_at_ms: 1730000000000,
         };
 
-        state.active_strategies.insert(initial_strategy.strategy_id.clone(), initial_strategy);
+        state
+            .active_strategies
+            .insert(initial_strategy.strategy_id.clone(), initial_strategy);
 
         Self {
             state,
@@ -153,11 +155,17 @@ impl CharterNodeService {
     /// Ingests a new market signal or synthesizes a new strategy from the debate pipeline.
     pub fn register_strategy(&mut self, strategy: CharterStrategy) {
         self.state.total_signals_processed += 1;
-        self.state.active_strategies.insert(strategy.strategy_id.clone(), strategy);
+        self.state
+            .active_strategies
+            .insert(strategy.strategy_id.clone(), strategy);
     }
 
     /// Activates or deactivates an existing strategy.
-    pub fn set_strategy_active(&mut self, strategy_id: &str, activated: bool) -> Result<bool, String> {
+    pub fn set_strategy_active(
+        &mut self,
+        strategy_id: &str,
+        activated: bool,
+    ) -> Result<bool, String> {
         if let Some(strat) = self.state.active_strategies.get_mut(strategy_id) {
             strat.is_activated = activated;
             Ok(true)
@@ -227,9 +235,16 @@ mod tests {
     fn test_charter_service_initialization_and_strategy() {
         let mut service = CharterNodeService::new("room_team7_office");
         assert_eq!(service.office_room_id, "room_team7_office");
-        assert!(service.state.active_strategies.contains_key("strat_cyan_momentum_alpha"));
+        assert!(service
+            .state
+            .active_strategies
+            .contains_key("strat_cyan_momentum_alpha"));
 
-        let strat = service.state.active_strategies.get("strat_cyan_momentum_alpha").unwrap();
+        let strat = service
+            .state
+            .active_strategies
+            .get("strat_cyan_momentum_alpha")
+            .unwrap();
         assert_eq!(strat.portfolio_rating, CharterPortfolioRating::Overweight);
         assert_eq!(strat.trader_action, CharterTraderAction::Buy);
         assert!(strat.confidence_score > 80.0);
@@ -237,7 +252,14 @@ mod tests {
         // Test activation toggle
         let toggled = service.set_strategy_active("strat_cyan_momentum_alpha", false);
         assert!(toggled.is_ok());
-        assert!(!service.state.active_strategies.get("strat_cyan_momentum_alpha").unwrap().is_activated);
+        assert!(
+            !service
+                .state
+                .active_strategies
+                .get("strat_cyan_momentum_alpha")
+                .unwrap()
+                .is_activated
+        );
     }
 
     #[test]
@@ -246,7 +268,12 @@ mod tests {
         let office_ecef = [1335000.0, -4650000.0, 4130000.0];
         let camera_ecef = [1335005.0, -4649998.0, 4130002.0];
 
-        let totem = service.compute_office_totem_3d(office_ecef, camera_ecef, 1, "strat_cyan_momentum_alpha");
+        let totem = service.compute_office_totem_3d(
+            office_ecef,
+            camera_ecef,
+            1,
+            "strat_cyan_momentum_alpha",
+        );
         assert!(totem.is_some());
         let t = totem.unwrap();
         assert_eq!(t.camera_relative_position[0], -5.0);

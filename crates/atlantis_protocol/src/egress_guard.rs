@@ -84,10 +84,16 @@ pub enum EgressSecurityError {
 impl std::fmt::Display for EgressSecurityError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::PrivateIpRestricted(ip) => write!(f, "Egress to private/restricted IP blocked: {}", ip),
-            Self::CloudMetadataBlocked(ip) => write!(f, "Egress to cloud metadata service blocked: {}", ip),
+            Self::PrivateIpRestricted(ip) => {
+                write!(f, "Egress to private/restricted IP blocked: {}", ip)
+            }
+            Self::CloudMetadataBlocked(ip) => {
+                write!(f, "Egress to cloud metadata service blocked: {}", ip)
+            }
             Self::DnsLookupFailed(h) => write!(f, "DNS resolution failed for host: {}", h),
-            Self::DisallowedHost(h) => write!(f, "Host is not in authorized egress whitelist: {}", h),
+            Self::DisallowedHost(h) => {
+                write!(f, "Host is not in authorized egress whitelist: {}", h)
+            }
         }
     }
 }
@@ -139,33 +145,55 @@ mod tests {
         let guard = EgressNetworkGuard::new(false);
 
         // Public IPs (Cloudflare 1.1.1.1, Google 8.8.8.8) are safe
-        assert!(guard.assert_safe_ip(IpAddr::from_str("1.1.1.1").unwrap()).is_ok());
-        assert!(guard.assert_safe_ip(IpAddr::from_str("8.8.8.8").unwrap()).is_ok());
+        assert!(guard
+            .assert_safe_ip(IpAddr::from_str("1.1.1.1").unwrap())
+            .is_ok());
+        assert!(guard
+            .assert_safe_ip(IpAddr::from_str("8.8.8.8").unwrap())
+            .is_ok());
 
         // Private IPv4 ranges
-        assert!(guard.assert_safe_ip(IpAddr::from_str("127.0.0.1").unwrap()).is_err());
-        assert!(guard.assert_safe_ip(IpAddr::from_str("10.0.0.237").unwrap()).is_err());
-        assert!(guard.assert_safe_ip(IpAddr::from_str("192.168.1.1").unwrap()).is_err());
-        assert!(guard.assert_safe_ip(IpAddr::from_str("172.16.5.10").unwrap()).is_err());
+        assert!(guard
+            .assert_safe_ip(IpAddr::from_str("127.0.0.1").unwrap())
+            .is_err());
+        assert!(guard
+            .assert_safe_ip(IpAddr::from_str("10.0.0.237").unwrap())
+            .is_err());
+        assert!(guard
+            .assert_safe_ip(IpAddr::from_str("192.168.1.1").unwrap())
+            .is_err());
+        assert!(guard
+            .assert_safe_ip(IpAddr::from_str("172.16.5.10").unwrap())
+            .is_err());
 
         // Cloud metadata IP
         let metadata_err = guard.assert_safe_ip(IpAddr::from_str("169.254.169.254").unwrap());
         assert_eq!(
             metadata_err,
-            Err(EgressSecurityError::CloudMetadataBlocked("169.254.169.254".into()))
+            Err(EgressSecurityError::CloudMetadataBlocked(
+                "169.254.169.254".into()
+            ))
         );
 
         // IPv6 Link-local and loopback
-        assert!(guard.assert_safe_ip(IpAddr::from_str("::1").unwrap()).is_err());
-        assert!(guard.assert_safe_ip(IpAddr::from_str("fe80::1").unwrap()).is_err());
+        assert!(guard
+            .assert_safe_ip(IpAddr::from_str("::1").unwrap())
+            .is_err());
+        assert!(guard
+            .assert_safe_ip(IpAddr::from_str("fe80::1").unwrap())
+            .is_err());
     }
 
     #[test]
     fn test_mcp_loopback_policy() {
         let mcp_guard = EgressNetworkGuard::new(true);
         // Loopback is permitted for local MCP
-        assert!(mcp_guard.assert_safe_ip(IpAddr::from_str("127.0.0.1").unwrap()).is_ok());
+        assert!(mcp_guard
+            .assert_safe_ip(IpAddr::from_str("127.0.0.1").unwrap())
+            .is_ok());
         // LAN is still strictly blocked
-        assert!(mcp_guard.assert_safe_ip(IpAddr::from_str("192.168.1.50").unwrap()).is_err());
+        assert!(mcp_guard
+            .assert_safe_ip(IpAddr::from_str("192.168.1.50").unwrap())
+            .is_err());
     }
 }

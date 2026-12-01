@@ -4,10 +4,13 @@
 //! and HTLC Escrow with Groth16 ZK-SNARK geofence settlements on Coral-V2.
 
 pub mod htlc_geofence;
-pub mod transport;
+pub mod oracle_verification;
 pub mod oracle_verification;
 pub mod temporal_anchor;
+pub mod temporal_anchor;
 pub mod temporal_trust;
+pub mod temporal_trust;
+pub mod transport;
 
 pub use htlc_geofence::{
     GeofencePublicInputs, Groth16Proof, HtlcGeofenceEngine, HtlcSettlementError, HtlcZkEscrow,
@@ -97,7 +100,7 @@ mod tests {
         let claimer_commitment: [u8; 32] = commit_hasher.finalize().into();
 
         let geofence = GeofencePublicInputs {
-            target_lat_scaled: 377749290,  // San Francisco 37.774929
+            target_lat_scaled: 377749290,   // San Francisco 37.774929
             target_lon_scaled: -1224194160, // -122.419416
             max_distance_sq_meters: 2500.0, // 50m radius
             claimer_commitment_hash: claimer_commitment,
@@ -169,14 +172,24 @@ mod tests {
     #[test]
     fn test_rollback_netcode_over_kuroshio_mesh_sync_and_misprediction_recovery() {
         let mut transport = BrowserMeshTransport::new("peer-alpha".to_string());
-        transport.on_peer_connected("peer-bravo".to_string(), ChannelReliability::UnreliableLossTolerant { max_packet_life_time_ms: 50 });
+        transport.on_peer_connected(
+            "peer-bravo".to_string(),
+            ChannelReliability::UnreliableLossTolerant {
+                max_packet_life_time_ms: 50,
+            },
+        );
 
         let mut bridge = RollbackNetcodeMeshBridge::new(4);
-        let env10 = bridge.record_local_frame(&mut transport, 10, 0x05, b"state_f10".to_vec(), 1000);
+        let env10 =
+            bridge.record_local_frame(&mut transport, 10, 0x05, b"state_f10".to_vec(), 1000);
         assert_eq!(transport.outgoing_queue.len(), 1);
 
         let expected_hash = match env10.payload {
-            MeshPayload::RollbackStateFrame { frame_number, state_hash, .. } => {
+            MeshPayload::RollbackStateFrame {
+                frame_number,
+                state_hash,
+                ..
+            } => {
                 assert_eq!(frame_number, 10);
                 state_hash
             }

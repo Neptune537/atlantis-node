@@ -533,12 +533,7 @@ async fn get_live_stream(State(state): State<Arc<RadioState>>) -> Response {
     let guard = ListenerGuard::acquire(Arc::clone(&state.listeners_active));
     let rx = state.tx.subscribe();
     let mut preroll = state.preroll.read().await.clone();
-    let is_wav = state
-        .meta
-        .read()
-        .await
-        .current_track
-        .ends_with(".wav");
+    let is_wav = state.meta.read().await.current_track.ends_with(".wav");
     let content_type = if is_wav { "audio/wav" } else { "audio/mpeg" };
 
     if !is_wav {
@@ -600,11 +595,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             media_dirs.push(PathBuf::from(env_dir));
         }
     }
-    media_dirs.push(PathBuf::from("/home/zero/siren-radio/broadcast_engine/audio_output/music"));
-    media_dirs.push(PathBuf::from("/home/zero/siren-radio/broadcast_engine/audio_output/music/liked_pool"));
-    media_dirs.push(PathBuf::from("/home/zero/siren-radio/broadcast_engine/audio_output/hourly_news"));
+    media_dirs.push(PathBuf::from(
+        "/home/zero/siren-radio/broadcast_engine/audio_output/music",
+    ));
+    media_dirs.push(PathBuf::from(
+        "/home/zero/siren-radio/broadcast_engine/audio_output/music/liked_pool",
+    ));
+    media_dirs.push(PathBuf::from(
+        "/home/zero/siren-radio/broadcast_engine/audio_output/hourly_news",
+    ));
     media_dirs.push(PathBuf::from("/home/zero/siren-radio"));
-    media_dirs.push(PathBuf::from("/home/zero/projects/Kuroshio Gyre/audio_output"));
+    media_dirs.push(PathBuf::from(
+        "/home/zero/projects/Kuroshio Gyre/audio_output",
+    ));
 
     let (tx, _) = broadcast::channel::<Bytes>(BROADCAST_CAPACITY);
     let initial_tracks = scan_mp3_assets(&media_dirs);
@@ -688,9 +691,15 @@ mod tests {
     #[test]
     fn test_parse_mpeg1_layer3_320kbps_header() {
         // 0xFF 0xFB = MPEG-1 Layer III without CRC; 0xE0 = 320 kbps, 44.1 kHz
-        assert_eq!(parse_mpeg_bitrate_bps(&[0xFF, 0xFB, 0xE0, 0x00]), Some(320_000));
+        assert_eq!(
+            parse_mpeg_bitrate_bps(&[0xFF, 0xFB, 0xE0, 0x00]),
+            Some(320_000)
+        );
         // 0x90 = 128 kbps
-        assert_eq!(parse_mpeg_bitrate_bps(&[0xFF, 0xFB, 0x90, 0x00]), Some(128_000));
+        assert_eq!(
+            parse_mpeg_bitrate_bps(&[0xFF, 0xFB, 0x90, 0x00]),
+            Some(128_000)
+        );
         assert_eq!(parse_mpeg_bitrate_bps(&[0x00, 0x00, 0x00, 0x00]), None);
     }
 
@@ -710,7 +719,9 @@ mod tests {
             Some("cross-origin")
         );
         assert_eq!(
-            headers.get(header::ACCEPT_RANGES).and_then(|v| v.to_str().ok()),
+            headers
+                .get(header::ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok()),
             Some("none")
         );
         assert!(headers.get(header::CONTENT_LENGTH).is_none());

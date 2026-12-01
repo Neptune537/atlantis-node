@@ -137,7 +137,10 @@ impl LoraSentryPacket {
     }
 
     /// Applies `LocationDisclosurePolicy` and returns the privacy-filtered alert payload (never exposing raw GPS).
-    pub fn to_discord_alert_payload_with_policy(&self, policy: &LocationDisclosurePolicy) -> String {
+    pub fn to_discord_alert_payload_with_policy(
+        &self,
+        policy: &LocationDisclosurePolicy,
+    ) -> String {
         let trigger_desc = match self.trigger {
             TamperTrigger::VibrationTiltShock => "🚨 VIBRATION / TILT / TOWING DETECTED",
             TamperTrigger::DoorBreached => "🚪 VEHICLE DOOR BREACHED",
@@ -347,7 +350,10 @@ impl SealedDualModeRadioFrame {
     }
 
     /// Verifies the Ed25519 signature and decrypts the ChaCha20-Poly1305 AEAD payload.
-    pub fn verify_and_open(&self, aead_key: &[u8; 32]) -> Result<LoraSentryPacket, AtlantisProtocolError> {
+    pub fn verify_and_open(
+        &self,
+        aead_key: &[u8; 32],
+    ) -> Result<LoraSentryPacket, AtlantisProtocolError> {
         if self.version != Self::CURRENT_VERSION {
             return Err(AtlantisProtocolError::CryptoError(format!(
                 "Unsupported frame version {}",
@@ -366,11 +372,8 @@ impl SealedDualModeRadioFrame {
             &self.nonce_hex,
             &self.ciphertext_hex,
         )?;
-        if !PearlEnclaveIdentity::verify_raw_digest(
-            &self.sender_did,
-            &digest,
-            &self.signature_hex,
-        ) {
+        if !PearlEnclaveIdentity::verify_raw_digest(&self.sender_did, &digest, &self.signature_hex)
+        {
             return Err(AtlantisProtocolError::CryptoError(
                 "Ed25519 frame signature verification failed".into(),
             ));
@@ -402,7 +405,9 @@ impl SealedDualModeRadioFrame {
                 },
             )
             .map_err(|_| {
-                AtlantisProtocolError::CryptoError("ChaCha20-Poly1305 AEAD decryption/AAD check failed".into())
+                AtlantisProtocolError::CryptoError(
+                    "ChaCha20-Poly1305 AEAD decryption/AAD check failed".into(),
+                )
             })?;
 
         serde_json::from_slice(&plaintext)
@@ -511,10 +516,13 @@ fn main() {
     // Simulate sensor check: window impact shock (2.4G) with owner absent
     let breach_packet = sentry.evaluate_sensor_tick(2.4, false, false, &[]);
     if let Some(packet) = breach_packet {
-        let identity = PearlEnclaveIdentity::from_secure_env("VEHICLE_SECRET_KEY", &packet.vehicle_did);
+        let identity =
+            PearlEnclaveIdentity::from_secure_env("VEHICLE_SECRET_KEY", &packet.vehicle_did);
         let key_seed = std::env::var("ATLANTIS_LORA_MESH_KEY")
             .unwrap_or_else(|_| "kuroshio-local-enclave".to_string());
-        let aead_key: [u8; 32] = Sha256::digest(format!("ATLANTIS_LORA_MESH_AEAD_KEY_V1:{}", key_seed).as_bytes()).into();
+        let aead_key: [u8; 32] =
+            Sha256::digest(format!("ATLANTIS_LORA_MESH_AEAD_KEY_V1:{}", key_seed).as_bytes())
+                .into();
         let policy = LocationDisclosurePolicy::ObfuscatedSector {
             sector_id: packet.geo.coarse_sector_id(),
         };
@@ -531,7 +539,10 @@ fn main() {
         println!("   Trigger        : {:?}", packet.trigger);
         println!("   RF Frequency   : 915.0 MHz (Dual-Mode Meshtastic + Sovereign Relay)");
         println!("   Payload Nonce  : #{}", packet.packet_nonce);
-        println!("   Ciphertext     : {} bytes (ChaCha20-Poly1305 AEAD)", sealed.ciphertext_hex.len() / 2);
+        println!(
+            "   Ciphertext     : {} bytes (ChaCha20-Poly1305 AEAD)",
+            sealed.ciphertext_hex.len() / 2
+        );
         println!("   ECEF Seal      : {}...", &sealed.ecef_privacy_seal[..16]);
         println!("   Discord Webhook Payload generated with LocationDisclosurePolicy.");
     }
@@ -574,12 +585,8 @@ mod tests {
         sentry.add_authorized_ble_device("AA:BB:CC:11:22:33");
 
         // Owner present in vehicle, car started
-        let alert = sentry.evaluate_sensor_tick(
-            1.2,
-            false,
-            true,
-            &["AA:BB:CC:11:22:33".to_string()],
-        );
+        let alert =
+            sentry.evaluate_sensor_tick(1.2, false, true, &["AA:BB:CC:11:22:33".to_string()]);
         assert!(alert.is_none());
     }
 
@@ -669,8 +676,14 @@ mod tests {
         assert!(tampered_rail.verify_and_open(&aead_key).is_err());
 
         let mut tampered_ct = sealed.clone();
-        let replacement_char = if tampered_ct.ciphertext_hex.starts_with('a') { "b" } else { "a" };
-        tampered_ct.ciphertext_hex.replace_range(0..1, replacement_char);
+        let replacement_char = if tampered_ct.ciphertext_hex.starts_with('a') {
+            "b"
+        } else {
+            "a"
+        };
+        tampered_ct
+            .ciphertext_hex
+            .replace_range(0..1, replacement_char);
         assert!(tampered_ct.verify_and_open(&aead_key).is_err());
     }
 }
