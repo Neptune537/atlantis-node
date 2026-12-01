@@ -21,7 +21,14 @@ const JUPITER_QUOTE_URL: &str = "https://api.jup.ag/swap/v1/quote?inputMint=So11
 
 fn extract_https_host(url: &str) -> Option<&str> {
     let rest = url.strip_prefix("https://")?;
-    Some(rest.split('/').next().unwrap_or(rest).split(':').next().unwrap_or(rest))
+    Some(
+        rest.split('/')
+            .next()
+            .unwrap_or(rest)
+            .split(':')
+            .next()
+            .unwrap_or(rest),
+    )
 }
 
 fn doh_resolve_ipv4(host: &str, iface: Option<&str>) -> Option<String> {
@@ -148,7 +155,10 @@ fn fetch_coinbase() -> Option<(f64, &'static str)> {
 fn fetch_kraken() -> Option<(f64, &'static str)> {
     let val = curl_get_json("https://api.kraken.com/0/public/Ticker?pair=SOLUSD")?;
     let result = val["result"].as_object()?;
-    let pair_obj = result.get("SOLUSD").or_else(|| result.get("XSOLZUSD")).or_else(|| result.values().next())?;
+    let pair_obj = result
+        .get("SOLUSD")
+        .or_else(|| result.get("XSOLZUSD"))
+        .or_else(|| result.values().next())?;
     let p = pair_obj["c"][0]
         .as_str()
         .and_then(|s| s.parse::<f64>().ok())?;
@@ -222,7 +232,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/home/zero/charter/cyan_engine.db"));
 
-    info!("Charter Quantitative Tick Feeder (Pure Rust) starting on DB: {}", db_path.display());
+    info!(
+        "Charter Quantitative Tick Feeder (Pure Rust) starting on DB: {}",
+        db_path.display()
+    );
     let conn = init_db(&db_path)?;
 
     let mut tick_count: u64 = 0;

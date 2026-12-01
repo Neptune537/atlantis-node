@@ -31,7 +31,8 @@ fn test_adversary_1_forged_identity_fails_authorization() {
     let victim_key = SigningKey::generate(&mut OsRng);
     let victim_verifying_key = victim_key.verifying_key();
 
-    let verification_result = victim_verifying_key.verify_strict(payload_bytes.as_bytes(), &signature);
+    let verification_result =
+        victim_verifying_key.verify_strict(payload_bytes.as_bytes(), &signature);
     assert!(
         verification_result.is_err(),
         "CRITICAL: Signature from attacker key must never verify against victim public key"
@@ -53,12 +54,12 @@ fn test_adversary_2_domain_separation_blocks_replay() {
     let signature = alice_key.sign(devnet_payload.as_bytes());
 
     // Mainnet authority reconstructs expected canonical domain transcript
-    let mainnet_expected_payload = format!("{}:{}:{}:{}", mainnet_domain, channel_id, sequence, amount);
+    let mainnet_expected_payload =
+        format!("{}:{}:{}:{}", mainnet_domain, channel_id, sequence, amount);
 
-    let replay_result = alice_key.verifying_key().verify_strict(
-        mainnet_expected_payload.as_bytes(),
-        &signature,
-    );
+    let replay_result = alice_key
+        .verifying_key()
+        .verify_strict(mainnet_expected_payload.as_bytes(), &signature);
     assert!(
         replay_result.is_err(),
         "CRITICAL: Cross-domain replay must be mathematically rejected by domain separator"
@@ -106,13 +107,22 @@ async fn test_adversary_3_concurrent_double_spend_race_blocked() {
         }
     }
 
-    assert_eq!(successes, 1, "Exactly one withdrawal transaction must succeed");
+    assert_eq!(
+        successes, 1,
+        "Exactly one withdrawal transaction must succeed"
+    );
     assert_eq!(failures, 9, "All 9 concurrent overdraws must be rejected");
 
     let l = ledger.read().await;
     let alice_balance = *l.balances.get(&alice_id).unwrap();
-    assert_eq!(alice_balance, 20.0, "Alice balance must be exactly 20.0 (100 - 80)");
-    assert!(l.verify_audit_invariants().is_ok(), "Double-entry invariants must hold");
+    assert_eq!(
+        alice_balance, 20.0,
+        "Alice balance must be exactly 20.0 (100 - 80)"
+    );
+    assert!(
+        l.verify_audit_invariants().is_ok(),
+        "Double-entry invariants must hold"
+    );
 }
 
 #[test]

@@ -1,5 +1,5 @@
-use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use thiserror::Error;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -31,10 +31,10 @@ impl SlashingOffense {
     /// Basis points (out of 10,000) of the staked CYAN collateral to be slashed.
     pub fn slash_penalty_bps(&self) -> u64 {
         match self {
-            SlashingOffense::ComputationFraud => 5_000,       // 50% slash
-            SlashingOffense::CanaryChallengeFailed => 10_000,  // 100% total burn
-            SlashingOffense::Equivocation => 7_500,          // 75% slash
-            SlashingOffense::ComputeAbandonment => 1_000,    // 10% slash
+            SlashingOffense::ComputationFraud => 5_000, // 50% slash
+            SlashingOffense::CanaryChallengeFailed => 10_000, // 100% total burn
+            SlashingOffense::Equivocation => 7_500,     // 75% slash
+            SlashingOffense::ComputeAbandonment => 1_000, // 10% slash
         }
     }
 }
@@ -97,10 +97,7 @@ impl PohSlashingEngine {
     }
 
     /// Processes verifiable slashing evidence against an offending validator/worker.
-    pub fn process_slashing(
-        &mut self,
-        evidence: &SlashingEvidence,
-    ) -> Result<u64, SlashingError> {
+    pub fn process_slashing(&mut self, evidence: &SlashingEvidence) -> Result<u64, SlashingError> {
         let node = self
             .nodes
             .get_mut(&evidence.offender_node_did)
@@ -152,7 +149,9 @@ mod tests {
             timestamp: 1730000000,
         };
 
-        let slashed = engine.process_slashing(&evidence).expect("Should slash 50%");
+        let slashed = engine
+            .process_slashing(&evidence)
+            .expect("Should slash 50%");
         assert_eq!(slashed, 5_000);
 
         let node = engine.get_node(node_did).unwrap();
@@ -177,7 +176,9 @@ mod tests {
             timestamp: 1730000000,
         };
 
-        let slashed = engine.process_slashing(&evidence).expect("Should 100% slash and jail");
+        let slashed = engine
+            .process_slashing(&evidence)
+            .expect("Should 100% slash and jail");
         assert_eq!(slashed, 20_000);
 
         let node = engine.get_node(node_did).unwrap();

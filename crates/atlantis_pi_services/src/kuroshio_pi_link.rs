@@ -67,7 +67,7 @@ pub struct ClusterPeer {
 pub struct DirectivePayload {
     pub directive_id: String,
     pub sender_node: String,
-    pub target_node: String, // Node ID or "ALL"
+    pub target_node: String,    // Node ID or "ALL"
     pub directive_type: String, // "QUORUM_ACTION", "TELEMETRY", "HEARTBEAT", "TETHER_ANNOUNCE"
     pub timestamp_unix: u64,
     pub data: serde_json::Value,
@@ -174,14 +174,14 @@ impl AppState {
     pub fn decrypt(&self, frame: &EncryptedFrame) -> Result<Vec<u8>, String> {
         let cipher = ChaCha20Poly1305::new_from_slice(&self.cluster_key)
             .map_err(|e| format!("cipher init error: {}", e))?;
-        let nonce_bytes = hex_decode(&frame.nonce_hex)
-            .map_err(|e| format!("invalid nonce: {}", e))?;
+        let nonce_bytes =
+            hex_decode(&frame.nonce_hex).map_err(|e| format!("invalid nonce: {}", e))?;
         if nonce_bytes.len() != 12 {
             return Err("invalid nonce length".into());
         }
         let nonce = Nonce::from_slice(&nonce_bytes);
-        let ciphertext = hex_decode(&frame.ciphertext_hex)
-            .map_err(|e| format!("invalid ciphertext: {}", e))?;
+        let ciphertext =
+            hex_decode(&frame.ciphertext_hex).map_err(|e| format!("invalid ciphertext: {}", e))?;
 
         cipher
             .decrypt(nonce, ciphertext.as_ref())
@@ -314,7 +314,10 @@ pub mod linux_rfcomm {
         unsafe {
             let fd = libc::socket(AF_BLUETOOTH, libc::SOCK_STREAM, BTPROTO_RFCOMM);
             if fd < 0 {
-                return Err(format!("socket(AF_BLUETOOTH) error: {}", std::io::Error::last_os_error()));
+                return Err(format!(
+                    "socket(AF_BLUETOOTH) error: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
 
             let opt: libc::c_int = 1;
@@ -353,7 +356,10 @@ pub mod linux_rfcomm {
         }
     }
 
-    pub async fn connect_rfcomm(mac_str: &str, channel: u8) -> Result<tokio::net::TcpStream, String> {
+    pub async fn connect_rfcomm(
+        mac_str: &str,
+        channel: u8,
+    ) -> Result<tokio::net::TcpStream, String> {
         let bdaddr = parse_mac_to_bdaddr(mac_str)?;
         let fd = unsafe {
             let s = libc::socket(AF_BLUETOOTH, libc::SOCK_STREAM, BTPROTO_RFCOMM);
@@ -380,7 +386,10 @@ pub mod linux_rfcomm {
                 let err = std::io::Error::last_os_error();
                 if err.raw_os_error() != Some(libc::EINPROGRESS) {
                     libc::close(s);
-                    return Err(format!("connect to {} RFCOMM ch {}: {}", mac_str, channel, err));
+                    return Err(format!(
+                        "connect to {} RFCOMM ch {}: {}",
+                        mac_str, channel, err
+                    ));
                 }
             }
             s
@@ -472,11 +481,8 @@ pub async fn probe_peer_bearer(state: &Arc<AppState>, peer_id: &str) {
     // 1. Probe Wi-Fi / TCP latency
     let start = Instant::now();
     let lan_target = format!("{}:{}", peer.lan_ip, TCP_DATA_PORT);
-    let wifi_res = tokio::time::timeout(
-        Duration::from_millis(800),
-        TcpStream::connect(&lan_target),
-    )
-    .await;
+    let wifi_res =
+        tokio::time::timeout(Duration::from_millis(800), TcpStream::connect(&lan_target)).await;
 
     let (wifi_score, rtt_ms) = match wifi_res {
         Ok(Ok(_stream)) => {
@@ -504,12 +510,8 @@ pub async fn probe_peer_bearer(state: &Arc<AppState>, peer_id: &str) {
     let bt_score = 0;
 
     // 3. Evaluate transition with hysteresis
-    let next_bearer = evaluate_bearer_transition(
-        peer.active_bearer,
-        wifi_score,
-        bt_score,
-        HYSTERESIS_MARGIN,
-    );
+    let next_bearer =
+        evaluate_bearer_transition(peer.active_bearer, wifi_score, bt_score, HYSTERESIS_MARGIN);
 
     // 4. Update peer
     {
@@ -597,8 +599,7 @@ pub async fn dispatch_directive_to_peer(
         BearerType::BluetoothRfcomm => {
             #[cfg(target_os = "linux")]
             {
-                let stream =
-                    linux_rfcomm::connect_rfcomm(&peer.bt_mac, RFCOMM_CHANNEL).await?;
+                let stream = linux_rfcomm::connect_rfcomm(&peer.bt_mac, RFCOMM_CHANNEL).await?;
                 send_frame_to_stream(stream, &frame).await?;
             }
             #[cfg(not(target_os = "linux"))]
@@ -640,10 +641,7 @@ pub async fn handle_incoming_frame(state: Arc<AppState>, mut stream: tokio::net:
                             .output()
                             .await;
                         if let Ok(c) = client {
-                            info!(
-                                "Forwarded to local actuator (:8900), exit={}",
-                                c.status
-                            );
+                            info!("Forwarded to local actuator (:8900), exit={}", c.status);
                         }
                     }
 
@@ -704,7 +702,10 @@ pub fn spawn_rfcomm_listener(state: Arc<AppState>, channel: u8) {
                 fd
             }
             Err(e) => {
-                error!("Failed to bind RFCOMM listener on channel {}: {}", channel, e);
+                error!(
+                    "Failed to bind RFCOMM listener on channel {}: {}",
+                    channel, e
+                );
                 return;
             }
         };
@@ -714,7 +715,11 @@ pub fn spawn_rfcomm_listener(state: Arc<AppState>, channel: u8) {
             let client_fd = unsafe {
                 let mut rem_addr: linux_rfcomm::SockAddrRc = std::mem::zeroed();
                 let mut opt = std::mem::size_of::<linux_rfcomm::SockAddrRc>() as libc::socklen_t;
-                libc::accept(raw_fd, &mut rem_addr as *mut _ as *mut libc::sockaddr, &mut opt)
+                libc::accept(
+                    raw_fd,
+                    &mut rem_addr as *mut _ as *mut libc::sockaddr,
+                    &mut opt,
+                )
             };
 
             if client_fd >= 0 {
@@ -763,7 +768,10 @@ pub fn spawn_maintenance_loop(state: Arc<AppState>) {
             for mut msg in msgs_to_retry {
                 match dispatch_directive_to_peer(&state, &msg.destination, &msg.payload).await {
                     Ok(_) => {
-                        info!("Successfully dispatched DTN msg '{}' to {}", msg.id, msg.destination);
+                        info!(
+                            "Successfully dispatched DTN msg '{}' to {}",
+                            msg.id, msg.destination
+                        );
                     }
                     Err(e) => {
                         msg.attempts += 1;
@@ -785,7 +793,10 @@ pub fn spawn_maintenance_loop(state: Arc<AppState>) {
 // -----------------------------------------------------------------------------
 
 async fn health_check() -> impl IntoResponse {
-    (StatusCode::OK, Json(json!({"status": "HEALTHY", "service": "kuroshio_pi_link", "version": "1.0.0"})))
+    (
+        StatusCode::OK,
+        Json(json!({"status": "HEALTHY", "service": "kuroshio_pi_link", "version": "1.0.0"})),
+    )
 }
 
 async fn get_link_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -915,9 +926,8 @@ pub async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = std::env::var("KUROSHIO_DATA_DIR")
         .or_else(|_| std::env::var("ATLANTIS_DATA_DIR"))
         .unwrap_or_else(|_| "/home/zero/projects/Kuroshio Gyre/data".into());
-    let token_path = std::env::var("KUROSHIO_VAULT_CLUSTER_TOKEN_PATH").unwrap_or_else(|_| {
-        format!("{}/.vault_cluster_token", data_dir.trim_end_matches('/'))
-    });
+    let token_path = std::env::var("KUROSHIO_VAULT_CLUSTER_TOKEN_PATH")
+        .unwrap_or_else(|_| format!("{}/.vault_cluster_token", data_dir.trim_end_matches('/')));
     let cluster_token = std::fs::read_to_string(&token_path).unwrap_or_else(|_| {
         tracing::warn!(
             "vault cluster token missing at {}; using ephemeral default (set KUROSHIO_VAULT_CLUSTER_TOKEN_PATH)",
@@ -965,7 +975,10 @@ pub async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bind_addr = format!("0.0.0.0:{}", HTTP_PORT);
     let app = make_app(Arc::clone(&state));
     let listener = TcpListener::bind(&bind_addr).await?;
-    info!("Kuroshio Pi Link REST API listening on http://{}", bind_addr);
+    info!(
+        "Kuroshio Pi Link REST API listening on http://{}",
+        bind_addr
+    );
 
     axum::serve(listener, app).await?;
     Ok(())
@@ -988,9 +1001,24 @@ fn detect_interfaces(node_id: &str) -> (String, String) {
 async fn register_known_peers(state: &Arc<AppState>, self_id: &str) {
     let mut peers = state.peers.write().await;
     let peer_configs = [
-        ("ursula", "zero-workstation", "10.0.0.237", "E4:FD:45:5C:27:9E"),
-        ("sebastian", "zero-screen-pi", "10.0.0.60", "D8:3A:DD:6A:CA:C5"),
-        ("triton", "atlantis-standby-pi", "10.0.0.147", "E4:5F:01:45:82:02"),
+        (
+            "ursula",
+            "zero-workstation",
+            "10.0.0.237",
+            "E4:FD:45:5C:27:9E",
+        ),
+        (
+            "sebastian",
+            "zero-screen-pi",
+            "10.0.0.60",
+            "D8:3A:DD:6A:CA:C5",
+        ),
+        (
+            "triton",
+            "atlantis-standby-pi",
+            "10.0.0.147",
+            "E4:5F:01:45:82:02",
+        ),
     ];
 
     for (pid, host, lan, bt) in peer_configs {

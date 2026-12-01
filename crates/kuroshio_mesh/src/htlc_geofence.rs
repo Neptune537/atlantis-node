@@ -241,7 +241,8 @@ impl HtlcGeofenceEngine {
 
         // Verify that proof was generated for the contract's specific target geofence
         if zk_proof.public_inputs.target_lat_scaled != contract.target_geofence.target_lat_scaled
-            || zk_proof.public_inputs.target_lon_scaled != contract.target_geofence.target_lon_scaled
+            || zk_proof.public_inputs.target_lon_scaled
+                != contract.target_geofence.target_lon_scaled
             || zk_proof.public_inputs.max_distance_sq_meters
                 != contract.target_geofence.max_distance_sq_meters
         {

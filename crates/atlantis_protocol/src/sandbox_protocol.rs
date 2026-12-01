@@ -69,9 +69,7 @@ pub enum GuestExecutionOutcome {
         stash: Vec<u8>,
     },
     /// Guest encountered a fatal sandboxed error.
-    Fault {
-        error_message: String,
-    },
+    Fault { error_message: String },
 }
 
 /// Host payload provided when re-entering the guest on pass 2 or 3.
@@ -113,7 +111,11 @@ mod tests {
         };
 
         match outcome {
-            GuestExecutionOutcome::PendingHostIo { llm_requests, stash, .. } => {
+            GuestExecutionOutcome::PendingHostIo {
+                llm_requests,
+                stash,
+                ..
+            } => {
                 assert_eq!(llm_requests.len(), 1);
                 assert_eq!(stash, vec![1, 2, 3, 4]);
             }

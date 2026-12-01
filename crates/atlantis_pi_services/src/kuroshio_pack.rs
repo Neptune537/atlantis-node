@@ -14,8 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let mut scene_path =
         PathBuf::from("/home/zero/projects/Kuroshio Gyre/Lemuria/assets/lemuria_manifest.json");
-    let mut out_dir =
-        PathBuf::from("/home/zero/projects/Kuroshio Gyre/dist_sealed_node/packs");
+    let mut out_dir = PathBuf::from("/home/zero/projects/Kuroshio Gyre/dist_sealed_node/packs");
 
     let mut i = 1;
     let mut key_env = String::from("KUROSHIO_PACK_KEY");
@@ -37,7 +36,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     while i < args.len() {
         match args[i].as_str() {
-            "pack" => { i += 1; }
+            "pack" => {
+                i += 1;
+            }
             "--scene" | "--input" if i + 1 < args.len() => {
                 scene_path = PathBuf::from(&args[i + 1]);
                 i += 2;
@@ -67,9 +68,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let bytes = std::fs::read(&verify_file)?;
         let env: solana_programs::NautpakEnvelope = serde_json::from_slice(&bytes)?;
-        let unsealed = vault.unseal_asset(&env, device_did)
+        let unsealed = vault
+            .unseal_asset(&env, device_did)
             .map_err(|e| format!("Verification failed: {}", e))?;
-        println!("✓ Verified .nautpak container: {} ({} bytes plaintext)", verify_file.display(), unsealed.len());
+        println!(
+            "✓ Verified .nautpak container: {} ({} bytes plaintext)",
+            verify_file.display(),
+            unsealed.len()
+        );
         return Ok(());
     }
 
@@ -163,7 +169,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let report_path = out_dir.join("kuroshio_pack_report.json");
     std::fs::write(&report_path, serde_json::to_vec_pretty(&report)?)?;
 
-    println!("✓ Packed {} -> {}", scene_path.display(), nautpak_path.display());
+    println!(
+        "✓ Packed {} -> {}",
+        scene_path.display(),
+        nautpak_path.display()
+    );
     println!("✓ Wrote manifest report -> {}", report_path.display());
     Ok(())
 }

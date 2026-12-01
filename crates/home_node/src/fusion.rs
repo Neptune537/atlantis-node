@@ -87,8 +87,8 @@ pub struct DataFusionConfig {
 impl Default for DataFusionConfig {
     fn default() -> Self {
         Self {
-            max_signal_age_s: 1800,     // 30 min max horizon
-            half_life_decay_s: 600.0,   // 10 min half-life decay
+            max_signal_age_s: 1800,   // 30 min max horizon
+            half_life_decay_s: 600.0, // 10 min half-life decay
             min_confidence_threshold: 0.20,
         }
     }
@@ -233,8 +233,8 @@ impl CrowdRadarFusionEngine {
 
         // Confidence score based on signal count, weights, and verified door inputs
         let signal_count = signals.len() as f32;
-        let confidence = (1.0 - (-total_raw_weight / 5.0).exp())
-            .min((signal_count / 10.0).clamp(0.1, 1.0));
+        let confidence =
+            (1.0 - (-total_raw_weight / 5.0).exp()).min((signal_count / 10.0).clamp(0.1, 1.0));
 
         let state = FusedVenueCrowdState {
             venue_id,

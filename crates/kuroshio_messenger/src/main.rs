@@ -121,7 +121,10 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<MessengerState>) {
 
 pub fn make_app(state: Arc<MessengerState>) -> Router {
     Router::new()
-        .route("/api/messenger/messages", get(list_messages_handler).post(send_message_handler))
+        .route(
+            "/api/messenger/messages",
+            get(list_messages_handler).post(send_message_handler),
+        )
         .route("/api/messenger/ws", get(ws_handler))
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -129,7 +132,9 @@ pub fn make_app(state: Arc<MessengerState>) -> Router {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let port = std::env::var("PORT").unwrap_or_else(|_| "8089".to_string()).parse::<u16>()?;
+    let port = std::env::var("PORT")
+        .unwrap_or_else(|_| "8089".to_string())
+        .parse::<u16>()?;
     let bind_addr = SocketAddr::from(([0, 0, 0, 0], port));
 
     let (tx, _) = broadcast::channel(256);
@@ -139,7 +144,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let app = make_app(state);
-    println!("[✓] Kuroshio Pure-Rust Quick Messenger listening on {}", bind_addr);
+    println!(
+        "[✓] Kuroshio Pure-Rust Quick Messenger listening on {}",
+        bind_addr
+    );
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     axum::serve(listener, app).await?;
     Ok(())

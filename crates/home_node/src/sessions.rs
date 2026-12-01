@@ -4,16 +4,28 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-pub struct SessionStore { db: Connection }
+pub struct SessionStore {
+    db: Connection,
+}
 
 /// Public room history is a bounded recent feed, not a permanent archive.
 pub const CLUB_HISTORY_PER_SCENE: usize = 1000;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-pub struct ClubPresence { pub principal_did: String, pub scene: String, pub seen_at_s: u64 }
+pub struct ClubPresence {
+    pub principal_did: String,
+    pub scene: String,
+    pub seen_at_s: u64,
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-pub struct ClubMessage { pub id: i64, pub principal_did: String, pub scene: String, pub text: String, pub sent_at_s: u64 }
+pub struct ClubMessage {
+    pub id: i64,
+    pub principal_did: String,
+    pub scene: String,
+    pub text: String,
+    pub sent_at_s: u64,
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct NodeScreenDescriptor {
@@ -238,7 +250,18 @@ pub fn canonical_world_destinations() -> Vec<WorldSiteAnchor> {
     entries
         .into_iter()
         .map(
-            |(site_id, label, category, lat, lon, alt, radius, access_state, verification, notes)| {
+            |(
+                site_id,
+                label,
+                category,
+                lat,
+                lon,
+                alt,
+                radius,
+                access_state,
+                verification,
+                notes,
+            )| {
                 WorldSiteAnchor {
                     site_id: site_id.to_string(),
                     label: label.to_string(),
@@ -272,12 +295,18 @@ fn valid_club_scene(scene: &str) -> bool {
 
 fn valid_node_identifier(raw: &str) -> bool {
     let s = raw.trim();
-    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn valid_display_text(raw: &str, max_chars: usize) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > max_chars || trimmed.chars().any(char::is_control) {
+    if trimmed.is_empty()
+        || trimmed.chars().count() > max_chars
+        || trimmed.chars().any(char::is_control)
+    {
         return None;
     }
     Some(trimmed.to_string())
@@ -300,7 +329,11 @@ fn valid_https_or_wss_url(raw: &str) -> bool {
         return false;
     }
     let host = if authority.starts_with('[') {
-        authority.split(']').next().unwrap_or("").trim_start_matches('[')
+        authority
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('[')
     } else {
         authority.split(':').next().unwrap_or("")
     };
@@ -318,7 +351,11 @@ fn valid_https_or_wss_url(raw: &str) -> bool {
         return false;
     }
     if let Some(after_172) = lower.strip_prefix("172.") {
-        if let Some(octet2) = after_172.split('.').next().and_then(|v| v.parse::<u8>().ok()) {
+        if let Some(octet2) = after_172
+            .split('.')
+            .next()
+            .and_then(|v| v.parse::<u8>().ok())
+        {
             if (16..=31).contains(&octet2) {
                 return false;
             }
@@ -337,12 +374,20 @@ impl SessionStore {
         #[cfg(unix)]
         if path != Path::new(":memory:") {
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let file = std::fs::OpenOptions::new().read(true).write(true).create(true)
-                .truncate(false).mode(0o600).open(path).map_err(|e| e.to_string())?;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| e.to_string())?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| e.to_string())?;
         }
         let db = Connection::open(path).map_err(|e| e.to_string())?;
-        db.busy_timeout(std::time::Duration::from_secs(3)).map_err(|e| e.to_string())?;
+        db.busy_timeout(std::time::Duration::from_secs(3))
+            .map_err(|e| e.to_string())?;
         db.execute_batch("PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS auth_sessions (
                 token_hash TEXT PRIMARY KEY, principal TEXT NOT NULL,
@@ -432,162 +477,352 @@ impl SessionStore {
         if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("Invalid session".into());
         }
-        Ok(atlantis_protocol::bytes_to_hex(&Sha256::digest(token.as_bytes())))
+        Ok(atlantis_protocol::bytes_to_hex(&Sha256::digest(
+            token.as_bytes(),
+        )))
     }
-    pub fn issue(&mut self, principal: &str, now: u64, identity_expiry: u64) -> Result<(String, u64), String> {
-        if now >= identity_expiry || !principal.starts_with("did:atlantis:") { return Err("Invalid identity".into()); }
+    pub fn issue(
+        &mut self,
+        principal: &str,
+        now: u64,
+        identity_expiry: u64,
+    ) -> Result<(String, u64), String> {
+        if now >= identity_expiry || !principal.starts_with("did:atlantis:") {
+            return Err("Invalid identity".into());
+        }
         let expires = identity_expiry.min(now.saturating_add(3600));
         let mut secret = [0u8; 32];
-        SystemRandom::new().fill(&mut secret).map_err(|_| "Session randomness unavailable")?;
+        SystemRandom::new()
+            .fill(&mut secret)
+            .map_err(|_| "Session randomness unavailable")?;
         let token = atlantis_protocol::bytes_to_hex(&secret);
         let tx = self.db.transaction().map_err(|e| e.to_string())?;
-        tx.execute("DELETE FROM auth_sessions WHERE expires <= ?1 OR last_seen <= ?2", params![now, now.saturating_sub(900)])
-            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM auth_sessions WHERE expires <= ?1 OR last_seen <= ?2",
+            params![now, now.saturating_sub(900)],
+        )
+        .map_err(|e| e.to_string())?;
         tx.execute("INSERT INTO auth_accounts VALUES (?1, ?2, ?2) ON CONFLICT(principal) DO UPDATE SET last_login=excluded.last_login", params![principal, now]).map_err(|e| e.to_string())?;
-        tx.execute("INSERT INTO auth_sessions VALUES (?1, ?2, ?3, ?4)", params![Self::hash(&token)?, principal, expires, now])
-            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO auth_sessions VALUES (?1, ?2, ?3, ?4)",
+            params![Self::hash(&token)?, principal, expires, now],
+        )
+        .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok((token, expires))
     }
     pub fn authenticate(&mut self, token: &str, now: u64) -> Result<String, String> {
         let hash = Self::hash(token)?;
         let tx = self.db.transaction().map_err(|e| e.to_string())?;
-        let row: Option<(String, u64, u64)> = tx.query_row(
-            "SELECT principal, expires, last_seen FROM auth_sessions WHERE token_hash=?1", [&hash],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).optional().map_err(|e| e.to_string())?;
+        let row: Option<(String, u64, u64)> = tx
+            .query_row(
+                "SELECT principal, expires, last_seen FROM auth_sessions WHERE token_hash=?1",
+                [&hash],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
         let (principal, expires, last_seen) = row.ok_or("Unknown or revoked session")?;
         if now >= expires || now >= last_seen.saturating_add(900) || now < last_seen {
             return Err("Expired session".into());
         }
-        tx.execute("UPDATE auth_sessions SET last_seen=?1 WHERE token_hash=?2", params![now, hash]).map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE auth_sessions SET last_seen=?1 WHERE token_hash=?2",
+            params![now, hash],
+        )
+        .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(principal)
     }
     pub fn personal_planet(&self, principal: &str) -> Result<Option<(String, String)>, String> {
-        self.db.query_row(
-            "SELECT planet_id, name FROM account_planets WHERE principal = ?1",
-            [principal],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional().map_err(|e| e.to_string())
+        self.db
+            .query_row(
+                "SELECT planet_id, name FROM account_planets WHERE principal = ?1",
+                [principal],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
     }
 
     pub fn set_personal_planet(&self, principal: &str, name: &str) -> Result<(), String> {
-        self.db.execute(
-            "INSERT INTO account_planets (principal, planet_id, name) VALUES (?1, ?2, ?3)
+        self.db
+            .execute(
+                "INSERT INTO account_planets (principal, planet_id, name) VALUES (?1, ?2, ?3)
              ON CONFLICT(principal) DO UPDATE SET name = excluded.name",
-            rusqlite::params![principal, uuid::Uuid::new_v4().to_string(), name],
-        ).map_err(|e| e.to_string())?;
+                rusqlite::params![principal, uuid::Uuid::new_v4().to_string(), name],
+            )
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 
     pub fn wallet(&self, principal: &str) -> Result<Option<String>, String> {
-        self.db.query_row("SELECT wallet FROM wallet_links WHERE principal=?1", [principal], |r| r.get(0))
-            .optional().map_err(|e| e.to_string())
+        self.db
+            .query_row(
+                "SELECT wallet FROM wallet_links WHERE principal=?1",
+                [principal],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
     }
-    pub fn set_club_presence(&mut self, principal: &str, scene: &str, now: u64) -> Result<(), String> {
-        if !valid_club_scene(scene) { return Err("Unknown public scene".into()); }
-        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
-        tx.execute("DELETE FROM club_presence WHERE seen_at<=?1 OR seen_at>?2",
-            params![now.saturating_sub(45), now]).map_err(|e| e.to_string())?;
-        tx.execute("INSERT INTO club_presence(principal,scene,seen_at) VALUES (?1,?2,?3)
+    pub fn set_club_presence(
+        &mut self,
+        principal: &str,
+        scene: &str,
+        now: u64,
+    ) -> Result<(), String> {
+        if !valid_club_scene(scene) {
+            return Err("Unknown public scene".into());
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM club_presence WHERE seen_at<=?1 OR seen_at>?2",
+            params![now.saturating_sub(45), now],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO club_presence(principal,scene,seen_at) VALUES (?1,?2,?3)
             ON CONFLICT(principal) DO UPDATE SET scene=excluded.scene,seen_at=excluded.seen_at",
-            params![principal, scene, now]).map_err(|e| e.to_string())?;
+            params![principal, scene, now],
+        )
+        .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
     pub fn clear_club_presence(&mut self, principal: &str) -> Result<(), String> {
-        self.db.execute("DELETE FROM club_presence WHERE principal=?1", [principal]).map_err(|e| e.to_string())?;
+        self.db
+            .execute("DELETE FROM club_presence WHERE principal=?1", [principal])
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
     pub fn club_presence(&self, scene: &str, now: u64) -> Result<Vec<ClubPresence>, String> {
-        if !valid_club_scene(scene) { return Err("Unknown public scene".into()); }
-        let mut query = self.db.prepare("SELECT principal,scene,seen_at FROM club_presence
-            WHERE scene=?1 AND seen_at>?2 AND seen_at<=?3 ORDER BY principal LIMIT 100").map_err(|e| e.to_string())?;
-        let rows = query.query_map(params![scene, now.saturating_sub(45), now], |row| Ok(ClubPresence {
-            principal_did: row.get(0)?, scene: row.get(1)?, seen_at_s: row.get(2)?,
-        })).map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>,_>>().map_err(|e| e.to_string())
+        if !valid_club_scene(scene) {
+            return Err("Unknown public scene".into());
+        }
+        let mut query = self
+            .db
+            .prepare(
+                "SELECT principal,scene,seen_at FROM club_presence
+            WHERE scene=?1 AND seen_at>?2 AND seen_at<=?3 ORDER BY principal LIMIT 100",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = query
+            .query_map(params![scene, now.saturating_sub(45), now], |row| {
+                Ok(ClubPresence {
+                    principal_did: row.get(0)?,
+                    scene: row.get(1)?,
+                    seen_at_s: row.get(2)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
     }
-    pub fn post_club_message(&mut self, principal: &str, scene: &str, text: &str, now: u64) -> Result<ClubMessage, String> {
-        if !valid_club_scene(scene) { return Err("Unknown public scene".into()); }
+    pub fn post_club_message(
+        &mut self,
+        principal: &str,
+        scene: &str,
+        text: &str,
+        now: u64,
+    ) -> Result<ClubMessage, String> {
+        if !valid_club_scene(scene) {
+            return Err("Unknown public scene".into());
+        }
         let body = text.trim();
         if body.is_empty() || body.chars().count() > 500 || body.chars().any(char::is_control) {
             return Err("Message must contain 1-500 printable characters".into());
         }
         // The write reservation covers presence, throttle, insertion and pruning,
         // including independent processes using the same database.
-        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
-        let present: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM club_presence
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let present: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM club_presence
             WHERE principal=?1 AND scene=?2 AND seen_at>?3 AND seen_at<=?4)",
-            params![principal,scene,now.saturating_sub(45),now], |row| row.get(0)).map_err(|e| e.to_string())?;
-        if !present { return Err("Join this scene before messaging".into()); }
-        let last: Option<u64> = tx.query_row("SELECT MAX(sent_at) FROM (
+                params![principal, scene, now.saturating_sub(45), now],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !present {
+            return Err("Join this scene before messaging".into());
+        }
+        let last: Option<u64> = tx
+            .query_row(
+                "SELECT MAX(sent_at) FROM (
             SELECT sent_at FROM club_message_rates WHERE principal=?1 UNION ALL
             SELECT sent_at FROM club_messages WHERE principal=?1 ORDER BY sent_at DESC LIMIT 1)",
-            [principal], |row| row.get(0)).map_err(|e| e.to_string())?;
-        if last.is_some_and(|sent| now < sent.saturating_add(2)) { return Err("Send messages at least two seconds apart".into()); }
-        tx.execute("INSERT INTO club_messages(principal,scene,text,sent_at) VALUES (?1,?2,?3,?4)",
-            params![principal,scene,body,now]).map_err(|e| e.to_string())?;
-        let message = ClubMessage { id: tx.last_insert_rowid(), principal_did: principal.into(),
-            scene: scene.into(), text: body.into(), sent_at_s: now };
-        tx.execute("DELETE FROM club_message_rates WHERE sent_at<=?1", [now.saturating_sub(2)]).map_err(|e| e.to_string())?;
-        tx.execute("INSERT INTO club_message_rates VALUES (?1,?2) ON CONFLICT(principal)
-            DO UPDATE SET sent_at=excluded.sent_at", params![principal,now]).map_err(|e| e.to_string())?;
-        tx.execute("DELETE FROM club_messages WHERE scene=?1 AND id NOT IN
+                [principal],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if last.is_some_and(|sent| now < sent.saturating_add(2)) {
+            return Err("Send messages at least two seconds apart".into());
+        }
+        tx.execute(
+            "INSERT INTO club_messages(principal,scene,text,sent_at) VALUES (?1,?2,?3,?4)",
+            params![principal, scene, body, now],
+        )
+        .map_err(|e| e.to_string())?;
+        let message = ClubMessage {
+            id: tx.last_insert_rowid(),
+            principal_did: principal.into(),
+            scene: scene.into(),
+            text: body.into(),
+            sent_at_s: now,
+        };
+        tx.execute(
+            "DELETE FROM club_message_rates WHERE sent_at<=?1",
+            [now.saturating_sub(2)],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO club_message_rates VALUES (?1,?2) ON CONFLICT(principal)
+            DO UPDATE SET sent_at=excluded.sent_at",
+            params![principal, now],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM club_messages WHERE scene=?1 AND id NOT IN
             (SELECT id FROM club_messages WHERE scene=?1 ORDER BY id DESC LIMIT ?2)",
-            params![scene,CLUB_HISTORY_PER_SCENE as i64]).map_err(|e| e.to_string())?;
+            params![scene, CLUB_HISTORY_PER_SCENE as i64],
+        )
+        .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(message)
     }
     pub fn club_messages(&self, scene: &str, after: i64) -> Result<Vec<ClubMessage>, String> {
-        if !valid_club_scene(scene) { return Err("Unknown public scene".into()); }
-        let mut query = self.db.prepare("SELECT id,principal,scene,text,sent_at FROM club_messages
-            WHERE scene=?1 AND id>?2 ORDER BY id DESC LIMIT 100").map_err(|e| e.to_string())?;
-        let rows = query.query_map(params![scene,after.max(0)], |row| Ok(ClubMessage {
-            id: row.get(0)?, principal_did: row.get(1)?, scene: row.get(2)?,
-            text: row.get(3)?, sent_at_s: row.get(4)?,
-        })).map_err(|e| e.to_string())?;
-        let mut messages = rows.collect::<Result<Vec<_>,_>>().map_err(|e| e.to_string())?;
+        if !valid_club_scene(scene) {
+            return Err("Unknown public scene".into());
+        }
+        let mut query = self
+            .db
+            .prepare(
+                "SELECT id,principal,scene,text,sent_at FROM club_messages
+            WHERE scene=?1 AND id>?2 ORDER BY id DESC LIMIT 100",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = query
+            .query_map(params![scene, after.max(0)], |row| {
+                Ok(ClubMessage {
+                    id: row.get(0)?,
+                    principal_did: row.get(1)?,
+                    scene: row.get(2)?,
+                    text: row.get(3)?,
+                    sent_at_s: row.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut messages = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
         messages.reverse();
         Ok(messages)
     }
-    pub fn issue_wallet_challenge(&mut self, principal: &str, wallet: &str, now: u64, ttl: u64)
-        -> Result<crate::SolanaWalletLinkChallenge, String> {
-        atlantis_protocol::PearlEnclaveIdentity::verifying_key_from_did(&format!("did:atlantis:{}", wallet))
-            .map_err(|e| e.to_string())?;
+    pub fn issue_wallet_challenge(
+        &mut self,
+        principal: &str,
+        wallet: &str,
+        now: u64,
+        ttl: u64,
+    ) -> Result<crate::SolanaWalletLinkChallenge, String> {
+        atlantis_protocol::PearlEnclaveIdentity::verifying_key_from_did(&format!(
+            "did:atlantis:{}",
+            wallet
+        ))
+        .map_err(|e| e.to_string())?;
         let challenge = crate::SolanaWalletLinkChallenge {
-            principal_did: principal.into(), wallet_pubkey_hex: wallet.to_ascii_lowercase(),
-            nonce: uuid::Uuid::new_v4().simple().to_string(), issued_at_s: now,
+            principal_did: principal.into(),
+            wallet_pubkey_hex: wallet.to_ascii_lowercase(),
+            nonce: uuid::Uuid::new_v4().simple().to_string(),
+            issued_at_s: now,
             expires_at_s: now.saturating_add(ttl.clamp(30, 300)),
         };
         let tx = self.db.transaction().map_err(|e| e.to_string())?;
-        let registered: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM auth_accounts WHERE principal=?1)", [principal], |r| r.get(0)).map_err(|e| e.to_string())?;
-        if !registered { return Err("Unknown account".into()); }
-        tx.execute("DELETE FROM wallet_challenges WHERE expires<=?1", [now]).map_err(|e| e.to_string())?;
+        let registered: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM auth_accounts WHERE principal=?1)",
+                [principal],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !registered {
+            return Err("Unknown account".into());
+        }
+        tx.execute("DELETE FROM wallet_challenges WHERE expires<=?1", [now])
+            .map_err(|e| e.to_string())?;
         // One active challenge per account; replacing it invalidates the older request.
-        tx.execute("DELETE FROM wallet_challenges WHERE principal=?1", [principal]).map_err(|e| e.to_string())?;
-        tx.execute("INSERT INTO wallet_challenges VALUES (?1, ?2, ?3, ?4)",
-            params![challenge.nonce, principal, challenge.expires_at_s, serde_json::to_string(&challenge).map_err(|e| e.to_string())?]).map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM wallet_challenges WHERE principal=?1",
+            [principal],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO wallet_challenges VALUES (?1, ?2, ?3, ?4)",
+            params![
+                challenge.nonce,
+                principal,
+                challenge.expires_at_s,
+                serde_json::to_string(&challenge).map_err(|e| e.to_string())?
+            ],
+        )
+        .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(challenge)
     }
-    pub fn link_wallet(&mut self, principal: &str, challenge: &crate::SolanaWalletLinkChallenge, signature: &str, now: u64)
-        -> Result<String, String> {
-        if principal != challenge.principal_did { return Err("Challenge owner mismatch".into()); }
+    pub fn link_wallet(
+        &mut self,
+        principal: &str,
+        challenge: &crate::SolanaWalletLinkChallenge,
+        signature: &str,
+        now: u64,
+    ) -> Result<String, String> {
+        if principal != challenge.principal_did {
+            return Err("Challenge owner mismatch".into());
+        }
         challenge.verify_wallet_signature(signature, now)?;
         let tx = self.db.transaction().map_err(|e| e.to_string())?;
         let payload: Option<String> = tx.query_row("SELECT payload FROM wallet_challenges WHERE nonce=?1 AND principal=?2 AND expires>?3",
             params![challenge.nonce, principal, now], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
-        if payload.as_deref() != Some(serde_json::to_string(challenge).map_err(|e| e.to_string())?.as_str()) {
+        if payload.as_deref()
+            != Some(
+                serde_json::to_string(challenge)
+                    .map_err(|e| e.to_string())?
+                    .as_str(),
+            )
+        {
             return Err("Unknown, expired or consumed wallet challenge".into());
         }
-        let existing: Option<String> = tx.query_row("SELECT wallet FROM wallet_links WHERE principal=?1", [principal], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
-        if existing.as_deref().is_some_and(|w| w != challenge.wallet_pubkey_hex) {
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT wallet FROM wallet_links WHERE principal=?1",
+                [principal],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if existing
+            .as_deref()
+            .is_some_and(|w| w != challenge.wallet_pubkey_hex)
+        {
             return Err("Wallet replacement requires a separate recovery flow".into());
         }
-        tx.execute("INSERT INTO wallet_links VALUES (?1, ?2) ON CONFLICT(principal) DO NOTHING", params![principal, challenge.wallet_pubkey_hex])
-            .map_err(|_| "Wallet already belongs to another account".to_string())?;
-        tx.execute("DELETE FROM wallet_challenges WHERE nonce=?1", [&challenge.nonce]).map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO wallet_links VALUES (?1, ?2) ON CONFLICT(principal) DO NOTHING",
+            params![principal, challenge.wallet_pubkey_hex],
+        )
+        .map_err(|_| "Wallet already belongs to another account".to_string())?;
+        tx.execute(
+            "DELETE FROM wallet_challenges WHERE nonce=?1",
+            [&challenge.nonce],
+        )
+        .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(challenge.wallet_pubkey_hex.clone())
     }
@@ -604,8 +839,11 @@ impl SessionStore {
         if !valid_node_identifier(clean_node) {
             return Err("node_id must be a safe ASCII identifier".into());
         }
-        atlantis_protocol::PearlEnclaveIdentity::verifying_key_from_did(&format!("did:atlantis:{}", node_pubkey_hex.trim()))
-            .map_err(|e| e.to_string())?;
+        atlantis_protocol::PearlEnclaveIdentity::verifying_key_from_did(&format!(
+            "did:atlantis:{}",
+            node_pubkey_hex.trim()
+        ))
+        .map_err(|e| e.to_string())?;
 
         let challenge = crate::NodeClaimChallenge {
             principal_did: principal.into(),
@@ -676,7 +914,9 @@ impl SessionStore {
         now: u64,
     ) -> Result<AccountNodeRecord, NodeBrowserError> {
         if principal != challenge.principal_did {
-            return Err(NodeBrowserError::Forbidden("Challenge owner mismatch".into()));
+            return Err(NodeBrowserError::Forbidden(
+                "Challenge owner mismatch".into(),
+            ));
         }
         challenge
             .verify_node_signature(signature, now)
@@ -763,26 +1003,57 @@ impl SessionStore {
     }
     pub fn revoke(&mut self, token: &str) -> Result<(), String> {
         let hash = Self::hash(token)?;
-        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
         // Logout withdraws this account's public opt-in and tears down any owner Node browser session.
-        let principal: Option<String> = tx.query_row(
-            "SELECT principal FROM auth_sessions WHERE token_hash=?1", [&hash],
-            |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+        let principal: Option<String> = tx
+            .query_row(
+                "SELECT principal FROM auth_sessions WHERE token_hash=?1",
+                [&hash],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
         if let Some(ref did) = principal {
-            tx.execute("DELETE FROM club_presence WHERE principal=?1", [did]).map_err(|e| e.to_string())?;
-            tx.execute("DELETE FROM node_browser_sessions WHERE principal=?1", [did]).map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM club_presence WHERE principal=?1", [did])
+                .map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM node_browser_sessions WHERE principal=?1",
+                [did],
+            )
+            .map_err(|e| e.to_string())?;
         }
-        tx.execute("DELETE FROM auth_sessions WHERE token_hash=?1", [&hash]).map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM auth_sessions WHERE token_hash=?1", [&hash])
+            .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
     pub fn revoke_all(&mut self, principal: &str) -> Result<(), String> {
-        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
-        tx.execute("DELETE FROM club_presence WHERE principal=?1", [principal]).map_err(|e| e.to_string())?;
-        tx.execute("DELETE FROM node_browser_sessions WHERE principal=?1", [principal]).map_err(|e| e.to_string())?;
-        tx.execute("DELETE FROM wallet_challenges WHERE principal=?1", [principal]).map_err(|e| e.to_string())?;
-        tx.execute("DELETE FROM node_claim_challenges WHERE principal=?1", [principal]).map_err(|e| e.to_string())?;
-        tx.execute("DELETE FROM auth_sessions WHERE principal=?1", [principal]).map_err(|e| e.to_string())?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM club_presence WHERE principal=?1", [principal])
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM node_browser_sessions WHERE principal=?1",
+            [principal],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM wallet_challenges WHERE principal=?1",
+            [principal],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM node_claim_challenges WHERE principal=?1",
+            [principal],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM auth_sessions WHERE principal=?1", [principal])
+            .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -796,15 +1067,25 @@ impl SessionStore {
         let clean_node = input.node_id.trim();
         let clean_office = input.office_id.trim();
         if !valid_node_identifier(clean_node) || !valid_node_identifier(clean_office) {
-            return Err(NodeBrowserError::Invalid("node_id and office_id must be safe ASCII identifiers".into()));
+            return Err(NodeBrowserError::Invalid(
+                "node_id and office_id must be safe ASCII identifiers".into(),
+            ));
         }
-        let clean_label = valid_display_text(&input.label, 80)
-            .ok_or_else(|| NodeBrowserError::Invalid("label must contain 1-80 printable characters".into()))?;
-        let clean_role = valid_display_text(&input.role, 80)
-            .ok_or_else(|| NodeBrowserError::Invalid("role must contain 1-80 printable characters".into()))?;
-        let clean_status = valid_display_text(&input.status, 32)
-            .ok_or_else(|| NodeBrowserError::Invalid("status must contain 1-32 printable characters".into()))?;
-        let clean_sig = match input.stream_signaling_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let clean_label = valid_display_text(&input.label, 80).ok_or_else(|| {
+            NodeBrowserError::Invalid("label must contain 1-80 printable characters".into())
+        })?;
+        let clean_role = valid_display_text(&input.role, 80).ok_or_else(|| {
+            NodeBrowserError::Invalid("role must contain 1-80 printable characters".into())
+        })?;
+        let clean_status = valid_display_text(&input.status, 32).ok_or_else(|| {
+            NodeBrowserError::Invalid("status must contain 1-32 printable characters".into())
+        })?;
+        let clean_sig = match input
+            .stream_signaling_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(url) => {
                 if !valid_https_or_wss_url(url) {
                     return Err(NodeBrowserError::Invalid(
@@ -816,14 +1097,18 @@ impl SessionStore {
             None => None,
         };
         if !input.cpu_usage_pct.is_finite() || !input.ram_usage_pct.is_finite() {
-            return Err(NodeBrowserError::Invalid("CPU and RAM usage percentages must be finite".into()));
+            return Err(NodeBrowserError::Invalid(
+                "CPU and RAM usage percentages must be finite".into(),
+            ));
         }
         let cpu_pct = input.cpu_usage_pct.clamp(0.0, 100.0);
         let ram_pct = input.ram_usage_pct.clamp(0.0, 100.0);
         let ecef = match input.ecef_anchor {
             Some(coords) => {
                 if !coords.iter().all(|v| v.is_finite()) {
-                    return Err(NodeBrowserError::Invalid("ecef_anchor coordinates must be finite".into()));
+                    return Err(NodeBrowserError::Invalid(
+                        "ecef_anchor coordinates must be finite".into(),
+                    ));
                 }
                 Some(coords)
             }
@@ -854,15 +1139,24 @@ impl SessionStore {
         for s in raw_screens {
             let sid = s.screen_id.trim();
             if !valid_node_identifier(sid) {
-                return Err(NodeBrowserError::Invalid("screen_id must be a safe ASCII identifier".into()));
+                return Err(NodeBrowserError::Invalid(
+                    "screen_id must be a safe ASCII identifier".into(),
+                ));
             }
             if !seen_screens.insert(sid.to_string()) {
-                return Err(NodeBrowserError::Invalid("Duplicate screen_id on node".into()));
+                return Err(NodeBrowserError::Invalid(
+                    "Duplicate screen_id on node".into(),
+                ));
             }
-            let dlabel = valid_display_text(&s.display_label, 64)
-                .ok_or_else(|| NodeBrowserError::Invalid("display_label must contain 1-64 printable characters".into()))?;
+            let dlabel = valid_display_text(&s.display_label, 64).ok_or_else(|| {
+                NodeBrowserError::Invalid(
+                    "display_label must contain 1-64 printable characters".into(),
+                )
+            })?;
             if !(64..=16384).contains(&s.width_px) || !(64..=16384).contains(&s.height_px) {
-                return Err(NodeBrowserError::Invalid("Screen resolution out of valid bounds (64..=16384)".into()));
+                return Err(NodeBrowserError::Invalid(
+                    "Screen resolution out of valid bounds (64..=16384)".into(),
+                ));
             }
             let hz = s.refresh_hz.clamp(1, 240);
             validated_screens.push(NodeScreenDescriptor {
@@ -876,19 +1170,25 @@ impl SessionStore {
             });
         }
 
-        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM account_nodes WHERE principal=?1 AND node_id=?2)",
-            params![principal, clean_node],
-            |r| r.get(0),
-        ).map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
-        if !exists {
-            let node_count: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM account_nodes WHERE principal=?1",
-                [principal],
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM account_nodes WHERE principal=?1 AND node_id=?2)",
+                params![principal, clean_node],
                 |r| r.get(0),
-            ).map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
+            )
+            .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
+        if !exists {
+            let node_count: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM account_nodes WHERE principal=?1",
+                    [principal],
+                    |r| r.get(0),
+                )
+                .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
             if node_count >= MAX_NODES_PER_ACCOUNT as i64 {
                 return Err(NodeBrowserError::Invalid(format!(
                     "At most {MAX_NODES_PER_ACCOUNT} nodes can be bound to one account"
@@ -919,7 +1219,8 @@ impl SessionStore {
         tx.execute(
             "DELETE FROM node_screens WHERE principal=?1 AND node_id=?2",
             params![principal, clean_node],
-        ).map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
+        )
+        .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
         for s in &validated_screens {
             tx.execute(
                 "INSERT INTO node_screens(principal, node_id, screen_id, display_label, width_px, height_px, refresh_hz, is_primary, stream_available)
@@ -931,7 +1232,8 @@ impl SessionStore {
                 ],
             ).map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
         }
-        tx.commit().map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
 
         Ok(AccountNodeRecord {
             node_id: clean_node.into(),
@@ -959,78 +1261,110 @@ impl SessionStore {
              FROM node_screens WHERE principal=?1 AND node_id=?2 ORDER BY is_primary DESC, screen_id LIMIT 8"
         ).map_err(|e| e.to_string())?;
 
-        let rows = node_stmt.query_map([principal], |row| {
-            let ex: Option<f64> = row.get(8)?;
-            let ey: Option<f64> = row.get(9)?;
-            let ez: Option<f64> = row.get(10)?;
-            let ecef_anchor = match (ex, ey, ez) {
-                (Some(x), Some(y), Some(z)) => Some([x, y, z]),
-                _ => None,
-            };
-            Ok(AccountNodeRecord {
-                node_id: row.get(0)?,
-                principal_did: principal.into(),
-                label: row.get(1)?,
-                office_id: row.get(2)?,
-                role: row.get(3)?,
-                stream_signaling_url: row.get(4)?,
-                status: row.get(5)?,
-                cpu_usage_pct: row.get::<_, f64>(6)? as f32,
-                ram_usage_pct: row.get::<_, f64>(7)? as f32,
-                ecef_anchor,
-                updated_at_s: row.get(11)?,
-                screens: Vec::new(),
-            })
-        }).map_err(|e| e.to_string())?;
-
-        let mut nodes = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
-        for node in &mut nodes {
-            let srows = screen_stmt.query_map(params![principal, &node.node_id], |row| {
-                Ok(NodeScreenDescriptor {
-                    screen_id: row.get(0)?,
-                    display_label: row.get(1)?,
-                    width_px: row.get::<_, i64>(2)? as u32,
-                    height_px: row.get::<_, i64>(3)? as u32,
-                    refresh_hz: row.get::<_, i64>(4)? as u32,
-                    is_primary: row.get::<_, i64>(5)? != 0,
-                    stream_available: row.get::<_, i64>(6)? != 0,
+        let rows = node_stmt
+            .query_map([principal], |row| {
+                let ex: Option<f64> = row.get(8)?;
+                let ey: Option<f64> = row.get(9)?;
+                let ez: Option<f64> = row.get(10)?;
+                let ecef_anchor = match (ex, ey, ez) {
+                    (Some(x), Some(y), Some(z)) => Some([x, y, z]),
+                    _ => None,
+                };
+                Ok(AccountNodeRecord {
+                    node_id: row.get(0)?,
+                    principal_did: principal.into(),
+                    label: row.get(1)?,
+                    office_id: row.get(2)?,
+                    role: row.get(3)?,
+                    stream_signaling_url: row.get(4)?,
+                    status: row.get(5)?,
+                    cpu_usage_pct: row.get::<_, f64>(6)? as f32,
+                    ram_usage_pct: row.get::<_, f64>(7)? as f32,
+                    ecef_anchor,
+                    updated_at_s: row.get(11)?,
+                    screens: Vec::new(),
                 })
-            }).map_err(|e| e.to_string())?;
-            node.screens = srows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut nodes = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        for node in &mut nodes {
+            let srows = screen_stmt
+                .query_map(params![principal, &node.node_id], |row| {
+                    Ok(NodeScreenDescriptor {
+                        screen_id: row.get(0)?,
+                        display_label: row.get(1)?,
+                        width_px: row.get::<_, i64>(2)? as u32,
+                        height_px: row.get::<_, i64>(3)? as u32,
+                        refresh_hz: row.get::<_, i64>(4)? as u32,
+                        is_primary: row.get::<_, i64>(5)? != 0,
+                        stream_available: row.get::<_, i64>(6)? != 0,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            node.screens = srows
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
         }
         Ok(nodes)
     }
 
-    pub fn delete_account_node(&mut self, principal: &str, node_id: &str) -> Result<(), NodeBrowserError> {
+    pub fn delete_account_node(
+        &mut self,
+        principal: &str,
+        node_id: &str,
+    ) -> Result<(), NodeBrowserError> {
         let clean_node = node_id.trim();
         if !valid_node_identifier(clean_node) {
-            return Err(NodeBrowserError::Invalid("node_id must be a safe ASCII identifier".into()));
+            return Err(NodeBrowserError::Invalid(
+                "node_id must be a safe ASCII identifier".into(),
+            ));
         }
-        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM account_nodes WHERE principal=?1 AND node_id=?2)",
-            params![principal, clean_node],
-            |r| r.get(0),
-        ).map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
-        if !exists {
-            let owned_by_other: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM account_nodes WHERE node_id=?1)",
-                [clean_node],
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM account_nodes WHERE principal=?1 AND node_id=?2)",
+                params![principal, clean_node],
                 |r| r.get(0),
-            ).map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
+            )
+            .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
+        if !exists {
+            let owned_by_other: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM account_nodes WHERE node_id=?1)",
+                    [clean_node],
+                    |r| r.get(0),
+                )
+                .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
             if owned_by_other {
-                return Err(NodeBrowserError::Forbidden("Caller does not own this node".into()));
+                return Err(NodeBrowserError::Forbidden(
+                    "Caller does not own this node".into(),
+                ));
             }
             return Err(NodeBrowserError::NotFound("Unknown node".into()));
         }
-        tx.execute("DELETE FROM node_screens WHERE principal=?1 AND node_id=?2", params![principal, clean_node])
+        tx.execute(
+            "DELETE FROM node_screens WHERE principal=?1 AND node_id=?2",
+            params![principal, clean_node],
+        )
+        .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM node_browser_sessions WHERE principal=?1 AND node_id=?2",
+            params![principal, clean_node],
+        )
+        .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM account_nodes WHERE principal=?1 AND node_id=?2",
+            params![principal, clean_node],
+        )
+        .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
+        tx.commit()
             .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
-        tx.execute("DELETE FROM node_browser_sessions WHERE principal=?1 AND node_id=?2", params![principal, clean_node])
-            .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
-        tx.execute("DELETE FROM account_nodes WHERE principal=?1 AND node_id=?2", params![principal, clean_node])
-            .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
-        tx.commit().map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
         Ok(())
     }
 
@@ -1067,28 +1401,43 @@ impl SessionStore {
         let clean_office = office_id.trim();
         let clean_node = node_id.trim();
         let clean_screen = screen_id.trim();
-        if !valid_node_identifier(clean_office) || !valid_node_identifier(clean_node) || !valid_node_identifier(clean_screen) {
-            return Err(NodeBrowserError::Invalid("office_id, node_id, and screen_id must be safe ASCII identifiers".into()));
+        if !valid_node_identifier(clean_office)
+            || !valid_node_identifier(clean_node)
+            || !valid_node_identifier(clean_screen)
+        {
+            return Err(NodeBrowserError::Invalid(
+                "office_id, node_id, and screen_id must be safe ASCII identifiers".into(),
+            ));
         }
 
-        let tx = self.db.transaction().map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
-        let registered_sig: Option<Option<String>> = tx.query_row(
-            "SELECT stream_signaling_url FROM account_nodes WHERE principal=?1 AND node_id=?2",
-            params![principal, clean_node],
-            |r| r.get(0),
-        ).optional().map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
+        let tx = self
+            .db
+            .transaction()
+            .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
+        let registered_sig: Option<Option<String>> = tx
+            .query_row(
+                "SELECT stream_signaling_url FROM account_nodes WHERE principal=?1 AND node_id=?2",
+                params![principal, clean_node],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
 
         let is_registered_owner = registered_sig.is_some();
         if !is_registered_owner && owner_did != Some(principal) {
-            return Err(NodeBrowserError::Forbidden("Caller is not authorized as the Node owner".into()));
+            return Err(NodeBrowserError::Forbidden(
+                "Caller is not authorized as the Node owner".into(),
+            ));
         }
 
         if is_registered_owner {
-            let screen_count: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM node_screens WHERE principal=?1 AND node_id=?2",
-                params![principal, clean_node],
-                |r| r.get(0),
-            ).map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
+            let screen_count: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM node_screens WHERE principal=?1 AND node_id=?2",
+                    params![principal, clean_node],
+                    |r| r.get(0),
+                )
+                .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
             if screen_count > 0 {
                 let has_screen: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM node_screens WHERE principal=?1 AND node_id=?2 AND screen_id=?3)",
@@ -1096,7 +1445,9 @@ impl SessionStore {
                     |r| r.get(0),
                 ).map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
                 if !has_screen {
-                    return Err(NodeBrowserError::NotFound("Unknown screen on bound node".into()));
+                    return Err(NodeBrowserError::NotFound(
+                        "Unknown screen on bound node".into(),
+                    ));
                 }
             }
         }
@@ -1106,22 +1457,31 @@ impl SessionStore {
         let base = effective_sig
             .map(str::trim)
             .filter(|s| !s.is_empty() && valid_https_or_wss_url(s))
-            .ok_or_else(|| NodeBrowserError::Unavailable("Browser worker and private stream are not deployed".into()))?;
+            .ok_or_else(|| {
+                NodeBrowserError::Unavailable(
+                    "Browser worker and private stream are not deployed".into(),
+                )
+            })?;
 
         let mut secret = [0u8; 16];
-        SystemRandom::new().fill(&mut secret)
+        SystemRandom::new()
+            .fill(&mut secret)
             .map_err(|_| NodeBrowserError::Unavailable("Session randomness unavailable".into()))?;
         let session_id = atlantis_protocol::bytes_to_hex(&secret);
         let signaling_endpoint = format!("{}/{}", base.trim_end_matches('/'), session_id);
         let expires = now.saturating_add(300);
 
-        tx.execute("DELETE FROM node_browser_sessions WHERE expires <= ?1", [now])
-            .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM node_browser_sessions WHERE expires <= ?1",
+            [now],
+        )
+        .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
         tx.execute(
             "INSERT INTO node_browser_sessions(session_id, principal, office_id, node_id, screen_id, signaling_url, expires) VALUES (?1,?2,?3,?4,?5,?6,?7)",
             params![session_id, principal, clean_office, clean_node, clean_screen, signaling_endpoint, expires],
         ).map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
-        tx.commit().map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
 
         Ok(NodeBrowserSession {
             session_id,
@@ -1134,53 +1494,86 @@ impl SessionStore {
         })
     }
 
-    pub fn list_node_browser_sessions(&self, principal: &str, now: u64) -> Result<Vec<NodeBrowserSession>, String> {
+    pub fn list_node_browser_sessions(
+        &self,
+        principal: &str,
+        now: u64,
+    ) -> Result<Vec<NodeBrowserSession>, String> {
         let mut stmt = self.db.prepare(
             "SELECT session_id, office_id, node_id, screen_id, signaling_url, expires
              FROM node_browser_sessions WHERE principal=?1 AND expires>?2 ORDER BY expires DESC LIMIT 64"
         ).map_err(|e| e.to_string())?;
-        let rows = stmt.query_map(params![principal, now], |row| {
-            Ok(NodeBrowserSession {
-                session_id: row.get(0)?,
-                principal_did: principal.into(),
-                office_id: row.get(1)?,
-                node_id: row.get(2)?,
-                screen_id: row.get(3)?,
-                signaling_endpoint: row.get(4)?,
-                expires_at_s: row.get(5)?,
+        let rows = stmt
+            .query_map(params![principal, now], |row| {
+                Ok(NodeBrowserSession {
+                    session_id: row.get(0)?,
+                    principal_did: principal.into(),
+                    office_id: row.get(1)?,
+                    node_id: row.get(2)?,
+                    screen_id: row.get(3)?,
+                    signaling_endpoint: row.get(4)?,
+                    expires_at_s: row.get(5)?,
+                })
             })
-        }).map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
     }
 
-    pub fn delete_node_browser_session(&mut self, principal: &str, session_id: &str) -> Result<(), NodeBrowserError> {
+    pub fn delete_node_browser_session(
+        &mut self,
+        principal: &str,
+        session_id: &str,
+    ) -> Result<(), NodeBrowserError> {
         let clean_id = session_id.trim();
         if !valid_node_identifier(clean_id) {
-            return Err(NodeBrowserError::Invalid("Invalid browser session identifier".into()));
+            return Err(NodeBrowserError::Invalid(
+                "Invalid browser session identifier".into(),
+            ));
         }
-        let tx = self.db.transaction().map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
-        let owner: Option<String> = tx.query_row(
-            "SELECT principal FROM node_browser_sessions WHERE session_id=?1", [clean_id],
-            |r| r.get(0)).optional().map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
+        let tx = self
+            .db
+            .transaction()
+            .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
+        let owner: Option<String> = tx
+            .query_row(
+                "SELECT principal FROM node_browser_sessions WHERE session_id=?1",
+                [clean_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
         match owner {
-            None => return Err(NodeBrowserError::NotFound("Unknown node browser session".into())),
+            None => {
+                return Err(NodeBrowserError::NotFound(
+                    "Unknown node browser session".into(),
+                ))
+            }
             Some(owner_did) if owner_did != principal => {
-                return Err(NodeBrowserError::Forbidden("Caller does not own this browser session".into()));
+                return Err(NodeBrowserError::Forbidden(
+                    "Caller does not own this browser session".into(),
+                ));
             }
             Some(_) => {}
         }
-        tx.execute("DELETE FROM node_browser_sessions WHERE session_id=?1", [clean_id])
+        tx.execute(
+            "DELETE FROM node_browser_sessions WHERE session_id=?1",
+            [clean_id],
+        )
+        .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
+        tx.commit()
             .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
-        tx.commit().map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
         Ok(())
     }
 
     pub fn count_node_browser_sessions(&self, principal: &str, now: u64) -> Result<i64, String> {
-        self.db.query_row(
-            "SELECT COUNT(*) FROM node_browser_sessions WHERE principal=?1 AND expires>?2",
-            params![principal, now],
-            |r| r.get(0),
-        ).map_err(|e| e.to_string())
+        self.db
+            .query_row(
+                "SELECT COUNT(*) FROM node_browser_sessions WHERE principal=?1 AND expires>?2",
+                params![principal, now],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
     }
 
     pub fn record_combat_intent(
@@ -1198,14 +1591,24 @@ impl SessionStore {
             return Err("Unknown elemental discipline".into());
         }
         let sk = skill.trim().to_ascii_lowercase();
-        if !matches!(sk.as_str(), "stance" | "strike" | "guard" | "counter" | "burst" | "seal") {
+        if !matches!(
+            sk.as_str(),
+            "stance" | "strike" | "guard" | "counter" | "burst" | "seal"
+        ) {
             return Err("Unknown combat skill".into());
         }
-        if !pos_x.is_finite() || !pos_z.is_finite() || pos_x.abs() > 10_000.0 || pos_z.abs() > 10_000.0 {
+        if !pos_x.is_finite()
+            || !pos_z.is_finite()
+            || pos_x.abs() > 10_000.0
+            || pos_z.abs() > 10_000.0
+        {
             return Err("Coordinates out of bounds".into());
         }
         let tgt = target.trim();
-        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
         let existing: Option<(i64, i64, i64, Option<String>)> = tx.query_row(
             "SELECT water_seal, fire_seal, guardian_cleared, sigil FROM combat_progression WHERE principal=?1",
             [principal],
@@ -1248,18 +1651,31 @@ impl SessionStore {
             return Err("Unsupported dungeon floor".into());
         }
         let clean_sigil = sigil.trim();
-        if clean_sigil.is_empty() || clean_sigil.len() > 96 || !clean_sigil.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
+        if clean_sigil.is_empty()
+            || clean_sigil.len() > 96
+            || !clean_sigil
+                .bytes()
+                .all(|b| b.is_ascii_graphic() || b == b' ')
+        {
             return Err("Invalid sigil identifier".into());
         }
-        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
-        let existing: Option<(i64, i64)> = tx.query_row(
-            "SELECT water_seal, fire_seal FROM combat_progression WHERE principal=?1",
-            [principal],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        ).optional().map_err(|e| e.to_string())?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let existing: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT water_seal, fire_seal FROM combat_progression WHERE principal=?1",
+                [principal],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
         let (w, f) = existing.unwrap_or((0, 0));
         if w == 0 || f == 0 {
-            return Err("Both Water and Fire seals must be unlocked before clearing the guardian".into());
+            return Err(
+                "Both Water and Fire seals must be unlocked before clearing the guardian".into(),
+            );
         }
         tx.execute(
             "UPDATE combat_progression SET guardian_cleared=1, sigil=?2, updated_at=?3 WHERE principal=?1",
@@ -1277,7 +1693,10 @@ impl SessionStore {
         })
     }
 
-    pub fn list_saved_destinations(&self, principal: &str) -> Result<Vec<SavedDestinationRecord>, String> {
+    pub fn list_saved_destinations(
+        &self,
+        principal: &str,
+    ) -> Result<Vec<SavedDestinationRecord>, String> {
         let mut stmt = self.db.prepare(
             "SELECT destination_id, label, category, latitude_deg, longitude_deg, altitude_m,
                     ecef_x, ecef_y, ecef_z, verification, notes, created_at, updated_at
@@ -1294,14 +1713,16 @@ impl SessionStore {
                     longitude_deg: row.get(4)?,
                     altitude_m: row.get(5)?,
                     ecef_anchor: [row.get(6)?, row.get(7)?, row.get(8)?],
-                    verification: SiteVerification::from_db(&ver_raw).unwrap_or(SiteVerification::Unverified),
+                    verification: SiteVerification::from_db(&ver_raw)
+                        .unwrap_or(SiteVerification::Unverified),
                     notes: row.get(10)?,
                     created_at_s: row.get::<_, i64>(11)?.max(0) as u64,
                     updated_at_s: row.get::<_, i64>(12)?.max(0) as u64,
                 })
             })
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
     }
 
     fn validate_and_insert_destination(
@@ -1316,13 +1737,17 @@ impl SessionStore {
                 "destination_id must be a safe ASCII identifier (1-64 chars)".into(),
             ));
         }
-        let label = valid_display_text(&input.label, 80)
-            .ok_or_else(|| NodeBrowserError::Invalid("label must be 1-80 printable characters".into()))?;
-        let category = valid_display_text(&input.category, 40)
-            .ok_or_else(|| NodeBrowserError::Invalid("category must be 1-40 printable characters".into()))?;
+        let label = valid_display_text(&input.label, 80).ok_or_else(|| {
+            NodeBrowserError::Invalid("label must be 1-80 printable characters".into())
+        })?;
+        let category = valid_display_text(&input.category, 40).ok_or_else(|| {
+            NodeBrowserError::Invalid("category must be 1-40 printable characters".into())
+        })?;
         let notes_trimmed = input.notes.trim();
         if notes_trimmed.chars().count() > 240 || notes_trimmed.chars().any(char::is_control) {
-            return Err(NodeBrowserError::Invalid("notes must be <= 240 printable characters".into()));
+            return Err(NodeBrowserError::Invalid(
+                "notes must be <= 240 printable characters".into(),
+            ));
         }
         let ecef = wgs84_to_ecef(input.latitude_deg, input.longitude_deg, input.altitude_m)
             .map_err(NodeBrowserError::Invalid)?;
@@ -1413,7 +1838,8 @@ impl SessionStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
         let record = Self::validate_and_insert_destination(&tx, principal, input, now)?;
-        tx.commit().map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
         Ok(record)
     }
 
@@ -1434,9 +1860,12 @@ impl SessionStore {
             .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
         let mut out = Vec::with_capacity(items.len());
         for item in items {
-            out.push(Self::validate_and_insert_destination(&tx, principal, item, now)?);
+            out.push(Self::validate_and_insert_destination(
+                &tx, principal, item, now,
+            )?);
         }
-        tx.commit().map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
         Ok(out)
     }
 
@@ -1457,7 +1886,9 @@ impl SessionStore {
             )
             .map_err(|e| NodeBrowserError::Unavailable(e.to_string()))?;
         if changed == 0 {
-            return Err(NodeBrowserError::NotFound("Saved destination not found".into()));
+            return Err(NodeBrowserError::NotFound(
+                "Saved destination not found".into(),
+            ));
         }
         Ok(true)
     }
@@ -1469,12 +1900,26 @@ mod tests {
     #[test]
     fn future_presence_is_hidden_and_cannot_authorize_messages() {
         let mut store = SessionStore::open(":memory:").unwrap();
-        store.set_club_presence("did:atlantis:alice", "Atlantis:surface", 1000).unwrap();
-        assert!(store.club_presence("Atlantis:surface", 900).unwrap().is_empty());
-        assert!(store.post_club_message("did:atlantis:alice", "Atlantis:surface", "future", 900).is_err());
-        store.set_club_presence("did:atlantis:bob", "Atlantis:surface", 900).unwrap();
-        assert_eq!(store.club_presence("Atlantis:surface", 900).unwrap().len(), 1);
-        assert!(store.post_club_message("did:atlantis:bob", "Atlantis:dungeon:1", "wrong scene", 900).is_err());
+        store
+            .set_club_presence("did:atlantis:alice", "Atlantis:surface", 1000)
+            .unwrap();
+        assert!(store
+            .club_presence("Atlantis:surface", 900)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .post_club_message("did:atlantis:alice", "Atlantis:surface", "future", 900)
+            .is_err());
+        store
+            .set_club_presence("did:atlantis:bob", "Atlantis:surface", 900)
+            .unwrap();
+        assert_eq!(
+            store.club_presence("Atlantis:surface", 900).unwrap().len(),
+            1
+        );
+        assert!(store
+            .post_club_message("did:atlantis:bob", "Atlantis:dungeon:1", "wrong scene", 900)
+            .is_err());
     }
 
     #[test]
@@ -1482,18 +1927,30 @@ mod tests {
         let mut store = SessionStore::open(":memory:").unwrap();
         let (alice, _) = store.issue("did:atlantis:alice", 100, 5000).unwrap();
         let (bob, _) = store.issue("did:atlantis:bob", 100, 5000).unwrap();
-        store.set_club_presence("did:atlantis:alice", "Atlantis:surface", 100).unwrap();
-        store.set_club_presence("did:atlantis:bob", "Atlantis:surface", 100).unwrap();
+        store
+            .set_club_presence("did:atlantis:alice", "Atlantis:surface", 100)
+            .unwrap();
+        store
+            .set_club_presence("did:atlantis:bob", "Atlantis:surface", 100)
+            .unwrap();
         store.revoke(&alice).unwrap();
         let peers = store.club_presence("Atlantis:surface", 101).unwrap();
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].principal_did, "did:atlantis:bob");
         assert!(store.authenticate(&bob, 101).is_ok());
         let wallet = "11".repeat(32);
-        store.issue_wallet_challenge("did:atlantis:bob", &wallet, 101, 300).unwrap();
+        store
+            .issue_wallet_challenge("did:atlantis:bob", &wallet, 101, 300)
+            .unwrap();
         store.revoke_all("did:atlantis:bob").unwrap();
-        assert!(store.club_presence("Atlantis:surface", 102).unwrap().is_empty());
-        let count: i64 = store.db.query_row("SELECT COUNT(*) FROM wallet_challenges", [], |r| r.get(0)).unwrap();
+        assert!(store
+            .club_presence("Atlantis:surface", 102)
+            .unwrap()
+            .is_empty());
+        let count: i64 = store
+            .db
+            .query_row("SELECT COUNT(*) FROM wallet_challenges", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(count, 0);
     }
 
@@ -1501,17 +1958,27 @@ mod tests {
     fn concurrent_connections_cannot_bypass_message_throttle() {
         let path = std::env::temp_dir().join(format!("club-race-{}.sqlite", uuid::Uuid::new_v4()));
         let mut store = SessionStore::open(&path).unwrap();
-        store.set_club_presence("did:atlantis:alice", "Atlantis:surface", 100).unwrap();
+        store
+            .set_club_presence("did:atlantis:alice", "Atlantis:surface", 100)
+            .unwrap();
         let other = SessionStore::open(&path).unwrap();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let joins: Vec<_> = [store, other].into_iter().map(|mut store| {
-            let barrier = barrier.clone();
-            std::thread::spawn(move || {
-                barrier.wait();
-                store.post_club_message("did:atlantis:alice", "Atlantis:surface", "race", 100).is_ok()
+        let joins: Vec<_> = [store, other]
+            .into_iter()
+            .map(|mut store| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    store
+                        .post_club_message("did:atlantis:alice", "Atlantis:surface", "race", 100)
+                        .is_ok()
+                })
             })
-        }).collect();
-        let accepted = joins.into_iter().map(|join| usize::from(join.join().unwrap())).sum::<usize>();
+            .collect();
+        let accepted = joins
+            .into_iter()
+            .map(|join| usize::from(join.join().unwrap()))
+            .sum::<usize>();
         assert_eq!(accepted, 1);
         let store = SessionStore::open(&path).unwrap();
         assert_eq!(store.club_messages("Atlantis:surface", 0).unwrap().len(), 1);
@@ -1522,26 +1989,66 @@ mod tests {
     #[test]
     fn history_is_bounded_without_resetting_throttle_and_failures_are_atomic() {
         let mut store = SessionStore::open(":memory:").unwrap();
-        store.set_club_presence("did:atlantis:alice", "Atlantis:surface", 100).unwrap();
+        store
+            .set_club_presence("did:atlantis:alice", "Atlantis:surface", 100)
+            .unwrap();
         // Model a busy room without expensive repeated setup. Pruning must not
         // allow a sender to post again when other accounts evict their history.
-        store.post_club_message("did:atlantis:alice", "Atlantis:surface", "original", 100).unwrap();
+        store
+            .post_club_message("did:atlantis:alice", "Atlantis:surface", "original", 100)
+            .unwrap();
         for _ in 0..CLUB_HISTORY_PER_SCENE {
-            store.db.execute("INSERT INTO club_messages(principal,scene,text,sent_at)
-                VALUES ('did:atlantis:other','Atlantis:surface','fixture',100)", []).unwrap();
+            store
+                .db
+                .execute(
+                    "INSERT INTO club_messages(principal,scene,text,sent_at)
+                VALUES ('did:atlantis:other','Atlantis:surface','fixture',100)",
+                    [],
+                )
+                .unwrap();
         }
-        store.set_club_presence("did:atlantis:bob", "Atlantis:surface", 100).unwrap();
-        store.post_club_message("did:atlantis:bob", "Atlantis:surface", "prune", 100).unwrap();
-        let count: i64 = store.db.query_row("SELECT COUNT(*) FROM club_messages", [], |r| r.get(0)).unwrap();
+        store
+            .set_club_presence("did:atlantis:bob", "Atlantis:surface", 100)
+            .unwrap();
+        store
+            .post_club_message("did:atlantis:bob", "Atlantis:surface", "prune", 100)
+            .unwrap();
+        let count: i64 = store
+            .db
+            .query_row("SELECT COUNT(*) FROM club_messages", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(count, CLUB_HISTORY_PER_SCENE as i64);
-        assert!(store.post_club_message("did:atlantis:alice", "Atlantis:surface", "too soon", 101).is_err());
-        store.db.execute_batch("CREATE TRIGGER fail_rate BEFORE INSERT ON club_message_rates
-            BEGIN SELECT RAISE(ABORT, 'synthetic rate write failure'); END;").unwrap();
-        assert!(store.post_club_message("did:atlantis:alice", "Atlantis:surface", "must roll back", 102).is_err());
-        let count: i64 = store.db.query_row("SELECT COUNT(*) FROM club_messages WHERE text='must roll back'", [], |r| r.get(0)).unwrap();
+        assert!(store
+            .post_club_message("did:atlantis:alice", "Atlantis:surface", "too soon", 101)
+            .is_err());
+        store
+            .db
+            .execute_batch(
+                "CREATE TRIGGER fail_rate BEFORE INSERT ON club_message_rates
+            BEGIN SELECT RAISE(ABORT, 'synthetic rate write failure'); END;",
+            )
+            .unwrap();
+        assert!(store
+            .post_club_message(
+                "did:atlantis:alice",
+                "Atlantis:surface",
+                "must roll back",
+                102
+            )
+            .is_err());
+        let count: i64 = store
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM club_messages WHERE text='must roll back'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert_eq!(count, 0);
         store.db.execute_batch("DROP TRIGGER fail_rate").unwrap();
-        assert!(store.post_club_message("did:atlantis:alice", "Atlantis:surface", "retry", 102).is_ok());
+        assert!(store
+            .post_club_message("did:atlantis:alice", "Atlantis:surface", "retry", 102)
+            .is_ok());
     }
     #[test]
     fn club_room_requires_real_scene_and_expires_presence_without_inventing_peers() {
@@ -1550,24 +2057,66 @@ mod tests {
         let alice = "did:atlantis:alice";
         let bob = "did:atlantis:bob";
         assert!(store.set_club_presence(alice, "private:home", 100).is_err());
-        assert!(store.club_presence("Atlantis:surface", 100).unwrap().is_empty());
-        store.set_club_presence(alice, "Atlantis:surface", 100).unwrap();
-        store.set_club_presence(bob, "Atlantis:surface", 101).unwrap();
-        assert_eq!(store.club_presence("Atlantis:surface", 102).unwrap().len(), 2);
-        assert_eq!(store.club_presence("Atlantis:surface", 147).unwrap().len(), 0);
-        assert!(store.post_club_message(alice, "Atlantis:surface", "too late", 200).is_err());
-        store.set_club_presence(alice, "Atlantis:surface", 200).unwrap();
-        store.set_club_presence(bob, "Atlantis:surface", 200).unwrap();
-        assert!(store.post_club_message(alice, "Atlantis:surface", "hello", 200).is_ok());
-        assert!(store.post_club_message(alice, "Atlantis:surface", "spam", 201).is_err());
-        assert!(store.post_club_message(bob, "Atlantis:surface", "hi", 202).is_ok());
-        assert!(store.post_club_message(bob, "Atlantis:surface", "\u{0}", 204).is_err());
+        assert!(store
+            .club_presence("Atlantis:surface", 100)
+            .unwrap()
+            .is_empty());
+        store
+            .set_club_presence(alice, "Atlantis:surface", 100)
+            .unwrap();
+        store
+            .set_club_presence(bob, "Atlantis:surface", 101)
+            .unwrap();
+        assert_eq!(
+            store.club_presence("Atlantis:surface", 102).unwrap().len(),
+            2
+        );
+        assert_eq!(
+            store.club_presence("Atlantis:surface", 147).unwrap().len(),
+            0
+        );
+        assert!(store
+            .post_club_message(alice, "Atlantis:surface", "too late", 200)
+            .is_err());
+        store
+            .set_club_presence(alice, "Atlantis:surface", 200)
+            .unwrap();
+        store
+            .set_club_presence(bob, "Atlantis:surface", 200)
+            .unwrap();
+        assert!(store
+            .post_club_message(alice, "Atlantis:surface", "hello", 200)
+            .is_ok());
+        assert!(store
+            .post_club_message(alice, "Atlantis:surface", "spam", 201)
+            .is_err());
+        assert!(store
+            .post_club_message(bob, "Atlantis:surface", "hi", 202)
+            .is_ok());
+        assert!(store
+            .post_club_message(bob, "Atlantis:surface", "\u{0}", 204)
+            .is_err());
         let messages = store.club_messages("Atlantis:surface", 0).unwrap();
-        assert_eq!(messages.iter().map(|message| message.text.as_str()).collect::<Vec<_>>(), vec!["hello", "hi"]);
-        assert!(store.club_messages("Atlantis:dungeon:1", 0).unwrap().is_empty());
+        assert_eq!(
+            messages
+                .iter()
+                .map(|message| message.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["hello", "hi"]
+        );
+        assert!(store
+            .club_messages("Atlantis:dungeon:1", 0)
+            .unwrap()
+            .is_empty());
         drop(store);
         let store = SessionStore::open(&path).unwrap();
-        assert_eq!(store.club_messages("Atlantis:surface", messages[0].id).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .club_messages("Atlantis:surface", messages[0].id)
+                .unwrap()
+                .len(),
+            1
+        );
         drop(store);
         std::fs::remove_file(path).unwrap();
     }
@@ -1580,23 +2129,54 @@ mod tests {
         store.issue("did:atlantis:bob", 100, 5000).unwrap();
         let key = atlantis_protocol::PearlEnclaveIdentity::from_label("persistent-wallet");
         let wallet = key.did().strip_prefix("did:atlantis:").unwrap().to_string();
-        let challenge = store.issue_wallet_challenge("did:atlantis:alice", &wallet, 100, 300).unwrap();
-        let signature = atlantis_protocol::bytes_to_hex(&key.signing_key().sign(challenge.signing_message().as_bytes()).to_bytes());
+        let challenge = store
+            .issue_wallet_challenge("did:atlantis:alice", &wallet, 100, 300)
+            .unwrap();
+        let signature = atlantis_protocol::bytes_to_hex(
+            &key.signing_key()
+                .sign(challenge.signing_message().as_bytes())
+                .to_bytes(),
+        );
         drop(store);
         let mut store = SessionStore::open(&path).unwrap();
-        assert!(store.link_wallet("did:atlantis:bob", &challenge, &signature, 101).is_err());
-        assert!(store.link_wallet("did:atlantis:alice", &challenge, &signature, 101).is_ok());
+        assert!(store
+            .link_wallet("did:atlantis:bob", &challenge, &signature, 101)
+            .is_err());
+        assert!(store
+            .link_wallet("did:atlantis:alice", &challenge, &signature, 101)
+            .is_ok());
         drop(store);
         let mut store = SessionStore::open(&path).unwrap();
-        assert_eq!(store.wallet("did:atlantis:alice").unwrap(), Some(wallet.clone()));
-        assert!(store.link_wallet("did:atlantis:alice", &challenge, &signature, 102).is_err());
-        let theft = store.issue_wallet_challenge("did:atlantis:bob", &wallet, 102, 300).unwrap();
-        let sig = atlantis_protocol::bytes_to_hex(&key.signing_key().sign(theft.signing_message().as_bytes()).to_bytes());
-        assert!(store.link_wallet("did:atlantis:bob", &theft, &sig, 103).is_err());
+        assert_eq!(
+            store.wallet("did:atlantis:alice").unwrap(),
+            Some(wallet.clone())
+        );
+        assert!(store
+            .link_wallet("did:atlantis:alice", &challenge, &signature, 102)
+            .is_err());
+        let theft = store
+            .issue_wallet_challenge("did:atlantis:bob", &wallet, 102, 300)
+            .unwrap();
+        let sig = atlantis_protocol::bytes_to_hex(
+            &key.signing_key()
+                .sign(theft.signing_message().as_bytes())
+                .to_bytes(),
+        );
+        assert!(store
+            .link_wallet("did:atlantis:bob", &theft, &sig, 103)
+            .is_err());
         assert!(store.wallet("did:atlantis:bob").unwrap().is_none());
-        let expired = store.issue_wallet_challenge("did:atlantis:bob", &wallet, 103, 30).unwrap();
-        let sig = atlantis_protocol::bytes_to_hex(&key.signing_key().sign(expired.signing_message().as_bytes()).to_bytes());
-        assert!(store.link_wallet("did:atlantis:bob", &expired, &sig, 133).is_err());
+        let expired = store
+            .issue_wallet_challenge("did:atlantis:bob", &wallet, 103, 30)
+            .unwrap();
+        let sig = atlantis_protocol::bytes_to_hex(
+            &key.signing_key()
+                .sign(expired.signing_message().as_bytes())
+                .to_bytes(),
+        );
+        assert!(store
+            .link_wallet("did:atlantis:bob", &expired, &sig, 133)
+            .is_err());
         drop(store);
         std::fs::remove_file(path).unwrap();
     }
@@ -1609,9 +2189,19 @@ mod tests {
         let (alice2, _) = store.issue("did:atlantis:alice", 100, 5000).unwrap();
         let (bob, _) = store.issue("did:atlantis:bob", 100, 5000).unwrap();
         assert_ne!(alice, alice2);
-        assert_eq!(store.authenticate(&alice, 101).unwrap(), "did:atlantis:alice");
+        assert_eq!(
+            store.authenticate(&alice, 101).unwrap(),
+            "did:atlantis:alice"
+        );
         assert_eq!(store.authenticate(&bob, 101).unwrap(), "did:atlantis:bob");
-        let raw: String = store.db.query_row("SELECT token_hash FROM auth_sessions WHERE principal='did:atlantis:bob'", [], |r| r.get(0)).unwrap();
+        let raw: String = store
+            .db
+            .query_row(
+                "SELECT token_hash FROM auth_sessions WHERE principal='did:atlantis:bob'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert_ne!(raw, bob);
         drop(store);
         let mut store = SessionStore::open(&path).unwrap();
@@ -1640,56 +2230,150 @@ mod tests {
         let sig = Some("wss://node.example/rtc");
 
         assert!(matches!(
-            store.create_node_browser_session("did:atlantis:bob", owner, sig, "kuroshio_hq", "seed_pi_58", 100),
+            store.create_node_browser_session(
+                "did:atlantis:bob",
+                owner,
+                sig,
+                "kuroshio_hq",
+                "seed_pi_58",
+                100
+            ),
             Err(NodeBrowserError::Forbidden(_))
         ));
         assert!(matches!(
-            store.create_node_browser_session("did:atlantis:alice", owner, sig, "http://10.0.0.58", "seed_pi_58", 100),
+            store.create_node_browser_session(
+                "did:atlantis:alice",
+                owner,
+                sig,
+                "http://10.0.0.58",
+                "seed_pi_58",
+                100
+            ),
             Err(NodeBrowserError::Invalid(_))
         ));
         assert!(matches!(
-            store.create_node_browser_session("did:atlantis:alice", owner, sig, "kuroshio_hq", "../etc", 100),
+            store.create_node_browser_session(
+                "did:atlantis:alice",
+                owner,
+                sig,
+                "kuroshio_hq",
+                "../etc",
+                100
+            ),
             Err(NodeBrowserError::Invalid(_))
         ));
         assert!(matches!(
-            store.create_node_browser_session("did:atlantis:alice", owner, None, "kuroshio_hq", "seed_pi_58", 100),
+            store.create_node_browser_session(
+                "did:atlantis:alice",
+                owner,
+                None,
+                "kuroshio_hq",
+                "seed_pi_58",
+                100
+            ),
             Err(NodeBrowserError::Unavailable(_))
         ));
 
         let sess = store
-            .create_node_browser_session("did:atlantis:alice", owner, sig, "kuroshio_hq", "seed_pi_58", 100)
+            .create_node_browser_session(
+                "did:atlantis:alice",
+                owner,
+                sig,
+                "kuroshio_hq",
+                "seed_pi_58",
+                100,
+            )
             .unwrap();
         assert_eq!(sess.principal_did, "did:atlantis:alice");
-        assert_eq!(sess.signaling_endpoint, format!("wss://node.example/rtc/{}", sess.session_id));
-        assert_eq!(store.count_node_browser_sessions("did:atlantis:alice", 101).unwrap(), 1);
+        assert_eq!(
+            sess.signaling_endpoint,
+            format!("wss://node.example/rtc/{}", sess.session_id)
+        );
+        assert_eq!(
+            store
+                .count_node_browser_sessions("did:atlantis:alice", 101)
+                .unwrap(),
+            1
+        );
         assert!(matches!(
             store.delete_node_browser_session("did:atlantis:bob", &sess.session_id),
             Err(NodeBrowserError::Forbidden(_))
         ));
 
         store.revoke(&alice_tok).unwrap();
-        assert_eq!(store.count_node_browser_sessions("did:atlantis:alice", 102).unwrap(), 0);
+        assert_eq!(
+            store
+                .count_node_browser_sessions("did:atlantis:alice", 102)
+                .unwrap(),
+            0
+        );
         assert!(matches!(
             store.delete_node_browser_session("did:atlantis:alice", &sess.session_id),
             Err(NodeBrowserError::NotFound(_))
         ));
 
         let _sess2 = store
-            .create_node_browser_session("did:atlantis:alice", owner, sig, "kuroshio_hq", "seed_pi_58", 110)
+            .create_node_browser_session(
+                "did:atlantis:alice",
+                owner,
+                sig,
+                "kuroshio_hq",
+                "seed_pi_58",
+                110,
+            )
             .unwrap();
-        assert_eq!(store.count_node_browser_sessions("did:atlantis:alice", 111).unwrap(), 1);
+        assert_eq!(
+            store
+                .count_node_browser_sessions("did:atlantis:alice", 111)
+                .unwrap(),
+            1
+        );
         store.revoke_all("did:atlantis:alice").unwrap();
-        assert_eq!(store.count_node_browser_sessions("did:atlantis:alice", 112).unwrap(), 0);
+        assert_eq!(
+            store
+                .count_node_browser_sessions("did:atlantis:alice", 112)
+                .unwrap(),
+            0
+        );
 
-        assert!(store.record_dungeon_clear("did:atlantis:alice", 1, "SIGIL_ATLANTIS_WATER_FIRE_V1", 120).is_err());
-        let p1 = store.record_combat_intent("did:atlantis:alice", "water", "strike", "water_seal", 12.0, -4.0, 121).unwrap();
+        assert!(store
+            .record_dungeon_clear("did:atlantis:alice", 1, "SIGIL_ATLANTIS_WATER_FIRE_V1", 120)
+            .is_err());
+        let p1 = store
+            .record_combat_intent(
+                "did:atlantis:alice",
+                "water",
+                "strike",
+                "water_seal",
+                12.0,
+                -4.0,
+                121,
+            )
+            .unwrap();
         assert!(p1.water_seal && !p1.fire_seal && !p1.guardian_cleared);
-        assert!(store.record_dungeon_clear("did:atlantis:alice", 1, "SIGIL_ATLANTIS_WATER_FIRE_V1", 122).is_err());
-        let p2 = store.record_combat_intent("did:atlantis:alice", "fire", "strike", "fire_seal", -12.0, -4.0, 123).unwrap();
+        assert!(store
+            .record_dungeon_clear("did:atlantis:alice", 1, "SIGIL_ATLANTIS_WATER_FIRE_V1", 122)
+            .is_err());
+        let p2 = store
+            .record_combat_intent(
+                "did:atlantis:alice",
+                "fire",
+                "strike",
+                "fire_seal",
+                -12.0,
+                -4.0,
+                123,
+            )
+            .unwrap();
         assert!(p2.water_seal && p2.fire_seal && !p2.guardian_cleared);
-        let cleared = store.record_dungeon_clear("did:atlantis:alice", 1, "SIGIL_ATLANTIS_WATER_FIRE_V1", 124).unwrap();
+        let cleared = store
+            .record_dungeon_clear("did:atlantis:alice", 1, "SIGIL_ATLANTIS_WATER_FIRE_V1", 124)
+            .unwrap();
         assert!(cleared.guardian_cleared);
-        assert_eq!(cleared.sigil.as_deref(), Some("SIGIL_ATLANTIS_WATER_FIRE_V1"));
+        assert_eq!(
+            cleared.sigil.as_deref(),
+            Some("SIGIL_ATLANTIS_WATER_FIRE_V1")
+        );
     }
 
     #[test]
@@ -1743,7 +2427,9 @@ mod tests {
                 },
             ],
         };
-        let saved = store.upsert_account_node("did:atlantis:alice", &workstation, 200).unwrap();
+        let saved = store
+            .upsert_account_node("did:atlantis:alice", &workstation, 200)
+            .unwrap();
         assert_eq!(saved.screens.len(), 2);
 
         let seed_pi = RegisterAccountNodeInput {
@@ -1766,35 +2452,99 @@ mod tests {
                 stream_available: false,
             }],
         };
-        store.upsert_account_node("did:atlantis:alice", &seed_pi, 201).unwrap();
+        store
+            .upsert_account_node("did:atlantis:alice", &seed_pi, 201)
+            .unwrap();
 
         let alice_nodes = store.list_account_nodes("did:atlantis:alice").unwrap();
         assert_eq!(alice_nodes.len(), 2);
-        assert_eq!(alice_nodes.iter().map(|n| n.screens.len()).sum::<usize>(), 3);
-        assert!(store.list_account_nodes("did:atlantis:bob").unwrap().is_empty());
+        assert_eq!(
+            alice_nodes.iter().map(|n| n.screens.len()).sum::<usize>(),
+            3
+        );
+        assert!(store
+            .list_account_nodes("did:atlantis:bob")
+            .unwrap()
+            .is_empty());
 
-        let s_dp = store.create_node_screen_session("did:atlantis:alice", None, None, "kuroshio_hq", "workstation_main", "DP-1", 210).unwrap();
-        let s_hdmi = store.create_node_screen_session("did:atlantis:alice", None, None, "kuroshio_hq", "workstation_main", "HDMI-1", 210).unwrap();
+        let s_dp = store
+            .create_node_screen_session(
+                "did:atlantis:alice",
+                None,
+                None,
+                "kuroshio_hq",
+                "workstation_main",
+                "DP-1",
+                210,
+            )
+            .unwrap();
+        let s_hdmi = store
+            .create_node_screen_session(
+                "did:atlantis:alice",
+                None,
+                None,
+                "kuroshio_hq",
+                "workstation_main",
+                "HDMI-1",
+                210,
+            )
+            .unwrap();
         assert_ne!(s_dp.session_id, s_hdmi.session_id);
         assert_eq!(s_dp.screen_id, "DP-1");
         assert_eq!(s_hdmi.screen_id, "HDMI-1");
-        assert_eq!(store.list_node_browser_sessions("did:atlantis:alice", 211).unwrap().len(), 2);
+        assert_eq!(
+            store
+                .list_node_browser_sessions("did:atlantis:alice", 211)
+                .unwrap()
+                .len(),
+            2
+        );
 
         assert!(matches!(
-            store.create_node_screen_session("did:atlantis:alice", None, None, "kuroshio_hq", "workstation_main", "VGA-9", 212),
+            store.create_node_screen_session(
+                "did:atlantis:alice",
+                None,
+                None,
+                "kuroshio_hq",
+                "workstation_main",
+                "VGA-9",
+                212
+            ),
             Err(NodeBrowserError::NotFound(_))
         ));
         assert!(matches!(
-            store.create_node_screen_session("did:atlantis:bob", None, None, "kuroshio_hq", "workstation_main", "DP-1", 212),
+            store.create_node_screen_session(
+                "did:atlantis:bob",
+                None,
+                None,
+                "kuroshio_hq",
+                "workstation_main",
+                "DP-1",
+                212
+            ),
             Err(NodeBrowserError::Forbidden(_))
         ));
         assert!(matches!(
             store.delete_account_node("did:atlantis:bob", "workstation_main"),
             Err(NodeBrowserError::Forbidden(_))
         ));
-        store.delete_account_node("did:atlantis:alice", "workstation_main").unwrap();
-        assert_eq!(store.list_node_browser_sessions("did:atlantis:alice", 213).unwrap().len(), 0);
-        assert_eq!(store.list_account_nodes("did:atlantis:alice").unwrap().len(), 1);
+        store
+            .delete_account_node("did:atlantis:alice", "workstation_main")
+            .unwrap();
+        assert_eq!(
+            store
+                .list_node_browser_sessions("did:atlantis:alice", 213)
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            store
+                .list_account_nodes("did:atlantis:alice")
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -1807,10 +2557,20 @@ mod tests {
         assert!(!alice.is_empty());
 
         let node_key = atlantis_protocol::PearlEnclaveIdentity::from_label("edge-node-rpi");
-        let node_pubkey = node_key.did().strip_prefix("did:atlantis:").unwrap().to_string();
+        let node_pubkey = node_key
+            .did()
+            .strip_prefix("did:atlantis:")
+            .unwrap()
+            .to_string();
 
         let challenge = store
-            .issue_node_claim_challenge("did:atlantis:alice", "screen_pi_60", &node_pubkey, 100, 300)
+            .issue_node_claim_challenge(
+                "did:atlantis:alice",
+                "screen_pi_60",
+                &node_pubkey,
+                100,
+                300,
+            )
             .unwrap();
         let signature = atlantis_protocol::bytes_to_hex(
             &node_key
@@ -1867,7 +2627,13 @@ mod tests {
         ));
 
         // Node already claimed by alice cannot be claimed by bob even with fresh challenge
-        let bob_challenge = store.issue_node_claim_challenge("did:atlantis:bob", "screen_pi_60", &node_pubkey, 103, 300);
+        let bob_challenge = store.issue_node_claim_challenge(
+            "did:atlantis:bob",
+            "screen_pi_60",
+            &node_pubkey,
+            103,
+            300,
+        );
         assert!(bob_challenge.is_err());
 
         drop(store);
