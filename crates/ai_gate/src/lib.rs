@@ -683,7 +683,9 @@ mod tests {
         assert!(fire_fallback.is_gemini_fallback);
         assert_eq!(fire_fallback.chamber.slot_id, "gemini_free_tier");
         assert_eq!(fire_fallback.chamber.model_name, "gemini-4-hydrogen");
-        assert!(fire_fallback.message.contains("defaulted to Google Gemini Free Tier"));
+        assert!(fire_fallback
+            .message
+            .contains("defaulted to Google Gemini Free Tier"));
     }
 
     #[test]

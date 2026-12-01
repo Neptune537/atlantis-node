@@ -421,7 +421,10 @@ fn bearer(headers: &HeaderMap) -> Result<&str, (StatusCode, String)> {
         .ok_or((StatusCode::UNAUTHORIZED, "Bearer session required".into()))
 }
 
-fn authenticate_session(state: &AppState, headers: &HeaderMap) -> Result<String, (StatusCode, String)> {
+fn authenticate_session(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<String, (StatusCode, String)> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Clock unavailable".into()))?
@@ -429,9 +432,19 @@ fn authenticate_session(state: &AppState, headers: &HeaderMap) -> Result<String,
     state
         .sessions
         .lock()
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session store unavailable".into(),
+            )
+        })?
         .authenticate(bearer(headers)?, now)
-        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or expired session".into()))
+        .map_err(|_| {
+            (
+                StatusCode::UNAUTHORIZED,
+                "Invalid or expired session".into(),
+            )
+        })
 }
 
 #[derive(Deserialize)]
@@ -446,16 +459,23 @@ async fn post_auth_logout(
     Json(req): Json<LogoutRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let principal = authenticate_session(&state, &headers)?;
-    let mut store = state
-        .sessions
-        .lock()
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?;
+    let mut store = state.sessions.lock().map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Session store unavailable".into(),
+        )
+    })?;
     if req.all_sessions {
         store.revoke_all(&principal)
     } else {
         store.revoke(bearer(&headers)?)
     }
-    .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session revocation failed".into()))?;
+    .map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Session revocation failed".into(),
+        )
+    })?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -467,9 +487,19 @@ async fn get_auth_me(
     let wallet = state
         .sessions
         .lock()
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Identity store unavailable".into()))?
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Identity store unavailable".into(),
+            )
+        })?
         .wallet(&principal)
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Wallet lookup failed".into()))?;
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Wallet lookup failed".into(),
+            )
+        })?;
     Ok(Json(serde_json::json!({
         "principal_did": principal,
         "linked_solana_wallet": wallet,
@@ -485,10 +515,12 @@ async fn post_auth_oidc_login(
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .map(|d| d.as_secs());
-    node.jwks_verifier
-        .ensure_google_keys()
-        .await
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Identity provider keys unavailable".into()))?;
+    node.jwks_verifier.ensure_google_keys().await.map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Identity provider keys unavailable".into(),
+        )
+    })?;
     let mut session = node
         .jwks_verifier
         .verify_and_bind_jwt_at(&req.id_token, now)
@@ -497,15 +529,35 @@ async fn post_auth_oidc_login(
     let (token, expires) = state
         .sessions
         .lock()
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session store unavailable".into(),
+            )
+        })?
         .issue(&session.did, now, session.expires_at_s)
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session persistence failed".into()))?;
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session persistence failed".into(),
+            )
+        })?;
     session.linked_solana_wallet = state
         .sessions
         .lock()
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Identity store unavailable".into()))?
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Identity store unavailable".into(),
+            )
+        })?
         .wallet(&session.did)
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Wallet lookup failed".into()))?;
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Wallet lookup failed".into(),
+            )
+        })?;
     session.session_token = token;
     session.expires_at_s = expires;
     Ok(Json(session))
@@ -516,7 +568,10 @@ async fn post_auth_align_accounts(
     Json(req): Json<AlignAccountsRequest>,
 ) -> Result<Json<home_node::VerifiedAtlantisSession>, (StatusCode, String)> {
     let _ = (state, req);
-    Err((StatusCode::FORBIDDEN, "Account alignment requires durable migration support".into()))
+    Err((
+        StatusCode::FORBIDDEN,
+        "Account alignment requires durable migration support".into(),
+    ))
 }
 
 async fn post_auth_issue_challenge(
@@ -530,13 +585,26 @@ async fn post_auth_issue_challenge(
         .unwrap_or_default()
         .as_secs();
     if principal != req.principal_did {
-        return Err((StatusCode::FORBIDDEN, "Account does not own wallet challenge".into()));
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Account does not own wallet challenge".into(),
+        ));
     }
     state
         .sessions
         .lock()
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Identity store unavailable".into()))?
-        .issue_wallet_challenge(&principal, &req.wallet_pubkey_hex, now, req.ttl_s.unwrap_or(300))
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Identity store unavailable".into(),
+            )
+        })?
+        .issue_wallet_challenge(
+            &principal,
+            &req.wallet_pubkey_hex,
+            now,
+            req.ttl_s.unwrap_or(300),
+        )
         .map(Json)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
@@ -546,7 +614,10 @@ async fn post_auth_sync_jwks(
     Json(req): Json<SyncJwksRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let _ = (state, req);
-    Err((StatusCode::FORBIDDEN, "Client-supplied signing keys are forbidden".into()))
+    Err((
+        StatusCode::FORBIDDEN,
+        "Client-supplied signing keys are forbidden".into(),
+    ))
 }
 
 async fn post_auth_link_wallet(
@@ -560,12 +631,20 @@ async fn post_auth_link_wallet(
         .unwrap_or_default()
         .as_secs();
     if principal != req.challenge.principal_did {
-        return Err((StatusCode::FORBIDDEN, "Account does not own wallet challenge".into()));
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Account does not own wallet challenge".into(),
+        ));
     }
     state
         .sessions
         .lock()
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Identity store unavailable".into()))?
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Identity store unavailable".into(),
+            )
+        })?
         .link_wallet(&principal, &req.challenge, &req.signature_hex, now)
         .map(|wallet| {
             Json(serde_json::json!({
@@ -737,7 +816,10 @@ async fn post_fortress_studio_projection(
         .fortress
         .get_room_absolute_ecef("room_lemuria_studio")
         .unwrap_or(node.siren_radio_daemon.fortress.ecef_coords);
-    Json(node.studio_room.compute_holodeck_projection_3d(room_ecef, req.camera_ecef))
+    Json(
+        node.studio_room
+            .compute_holodeck_projection_3d(room_ecef, req.camera_ecef),
+    )
 }
 
 async fn post_provision_store_stake(
@@ -828,7 +910,8 @@ async fn post_monthly_stake_drip(
     if !billing_enabled {
         return Err((
             StatusCode::FORBIDDEN,
-            "Pre-launch preview mode: monthly network pool drips are currently disabled.".to_string(),
+            "Pre-launch preview mode: monthly network pool drips are currently disabled."
+                .to_string(),
         ));
     }
 
@@ -920,7 +1003,10 @@ async fn handle_execution_rail_socket(mut socket: WebSocket, state: Arc<AppState
 }
 
 fn extract_vault_token(headers: &HeaderMap) -> Option<String> {
-    if let Some(v) = headers.get("x-atlantis-vault-token").and_then(|h| h.to_str().ok()) {
+    if let Some(v) = headers
+        .get("x-atlantis-vault-token")
+        .and_then(|h| h.to_str().ok())
+    {
         if !v.trim().is_empty() {
             return Some(v.trim().to_string());
         }
@@ -998,7 +1084,9 @@ async fn post_vault_import(
         .key_vault
         .import_cluster_bundle(bundle)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    Ok(Json(serde_json::json!({ "status": "ok", "imported_keys": count })))
+    Ok(Json(
+        serde_json::json!({ "status": "ok", "imported_keys": count }),
+    ))
 }
 
 async fn post_vault_sync_peer(
@@ -1022,7 +1110,8 @@ async fn post_vault_sync_peer(
     let node_id = state.home_node.read().await.consensus.node_id.clone();
     let bundle = state.key_vault.export_cluster_bundle(&node_id);
     let target = format!("{}/api/vault/import", req.peer_url.trim_end_matches('/'));
-    let payload_str = serde_json::to_string(&bundle).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let payload_str = serde_json::to_string(&bundle)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let mut cmd = tokio::process::Command::new("curl");
     cmd.arg("-sS")
@@ -1033,7 +1122,10 @@ async fn post_vault_sync_peer(
         .arg("-H")
         .arg("Content-Type: application/json")
         .arg("-H")
-        .arg(format!("X-Atlantis-Vault-Token: {}", state.key_vault.cluster_token()))
+        .arg(format!(
+            "X-Atlantis-Vault-Token: {}",
+            state.key_vault.cluster_token()
+        ))
         .arg("--data-binary")
         .arg("@-")
         .arg(&target)
@@ -1041,15 +1133,23 @@ async fn post_vault_sync_peer(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
-    let mut child = cmd.spawn().map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt;
         let _ = stdin.write_all(payload_str.as_bytes()).await;
     }
-    let out = child.wait_with_output().await.map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let out = child
+        .wait_with_output()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err((StatusCode::BAD_GATEWAY, format!("Peer sync failed: {}", err)));
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!("Peer sync failed: {}", err),
+        ));
     }
     Ok(Json(serde_json::json!({
         "status": "ok",
@@ -1062,12 +1162,16 @@ async fn post_vault_sync_peer(
 async fn get_sbir_audit(
     State(state): State<Arc<AppState>>,
 ) -> Json<home_node::sbir_audit_agent::SbirComplianceAuditReport> {
-    if let Some(cached) = home_node::sbir_audit_agent::load_cached_audit_report(state.key_vault.data_dir()) {
+    if let Some(cached) =
+        home_node::sbir_audit_agent::load_cached_audit_report(state.key_vault.data_dir())
+    {
         return Json(cached);
     }
     let node = state.home_node.read().await;
     let snapshot = home_node::sbir_audit_agent::build_audit_snapshot(&node, &state.key_vault);
-    Json(home_node::sbir_audit_agent::build_deterministic_report(&snapshot))
+    Json(home_node::sbir_audit_agent::build_deterministic_report(
+        &snapshot,
+    ))
 }
 
 async fn post_run_sbir_audit(
@@ -1399,7 +1503,12 @@ async fn post_lora_meshtastic_ingest(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let mut gate = state.lora_gate.write().await;
     let rec = gate
-        .ingest_envelope(svc.envelope, Some(svc.gateway_id.clone()), svc.rssi_dbm, svc.snr_db)
+        .ingest_envelope(
+            svc.envelope,
+            Some(svc.gateway_id.clone()),
+            svc.rssi_dbm,
+            svc.snr_db,
+        )
         .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
 
     Ok(Json(serde_json::json!({
@@ -1534,7 +1643,8 @@ fn run_founding_guild_cli(args: &[String]) -> Result<i32, String> {
     )
     .map_err(|e| format!("Invalid --evidence UUID: {e}"))?;
 
-    let node_id = std::env::var("ATLANTIS_NODE_ID").unwrap_or_else(|_| "zero-rpi-node-01".to_string());
+    let node_id =
+        std::env::var("ATLANTIS_NODE_ID").unwrap_or_else(|_| "zero-rpi-node-01".to_string());
     let data_dir = resolve_atlantis_data_dir();
     let vault = home_node::network_vault::NetworkKeyVault::new(&data_dir, &node_id);
     let issuer = home_node::founding_guild::load_or_init_campaign_identity(&vault, campaign_id)?;
@@ -1546,7 +1656,14 @@ fn run_founding_guild_cli(args: &[String]) -> Result<i32, String> {
         .unwrap_or_default()
         .as_secs();
     let pass = store
-        .issue_pass(&issuer, campaign_id, club_id, &recipient_did, evidence_id, now_s)
+        .issue_pass(
+            &issuer,
+            campaign_id,
+            club_id,
+            &recipient_did,
+            evidence_id,
+            now_s,
+        )
         .map_err(|e| e.to_string())?;
     let out = serde_json::to_string_pretty(&pass).map_err(|e| e.to_string())?;
     println!("{out}");
@@ -1671,7 +1788,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&key_vault),
     ));
     let lora_aead_key = derive_lora_mesh_aead_key(&key_vault);
-    let lora_gate = RwLock::new(home_node::car_sentry::LoraMeshSecurityGate::new(lora_aead_key));
+    let lora_gate = RwLock::new(home_node::car_sentry::LoraMeshSecurityGate::new(
+        lora_aead_key,
+    ));
 
     let founding_guild_campaign_id = home_node::founding_guild::default_campaign_id();
     let campaign_issuer = home_node::founding_guild::load_or_init_campaign_identity(
@@ -1682,7 +1801,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut founding_guild_approved_issuers = vec![campaign_issuer.did().to_string()];
     if let Ok(extra) = std::env::var("ATLANTIS_FOUNDING_GUILD_ISSUERS") {
         for did in extra.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            if !founding_guild_approved_issuers.iter().any(|existing| existing == did) {
+            if !founding_guild_approved_issuers
+                .iter()
+                .any(|existing| existing == did)
+            {
                 founding_guild_approved_issuers.push(did.to_string());
             }
         }
@@ -1793,7 +1915,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Periodic auto-sync to SQLite disk
             if let Err(e) = node.ledger.persist_to_sqlite(&sqlite_db_path_for_heartbeat) {
-                error!("Failed to persist ledger to SQLite ({}): {}", sqlite_db_path_for_heartbeat, e);
+                error!(
+                    "Failed to persist ledger to SQLite ({}): {}",
+                    sqlite_db_path_for_heartbeat, e
+                );
             }
         }
     });

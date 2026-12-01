@@ -390,10 +390,9 @@ impl EngineState {
             );
             ("Sell".to_string(), conv, reason)
         } else if buy_trigger {
-            let conv = (6.5
-                + (38.0 - rsi_14).max(0.0) * 0.06
-                + (-1.2 - vwap_delta_pct).max(0.0) * 0.5)
-                .clamp(6.5, 8.8);
+            let conv =
+                (6.5 + (38.0 - rsi_14).max(0.0) * 0.06 + (-1.2 - vwap_delta_pct).max(0.0) * 0.5)
+                    .clamp(6.5, 8.8);
             let reason = format!(
                 "Buy signal: RSI-14={:.2}, VWAP delta={:+.2}%, spread={:.2}bps",
                 rsi_14, vwap_delta_pct, quote.spread_bps
@@ -605,10 +604,12 @@ impl EngineState {
             .conviction
             .unwrap_or(self.indicators.conviction_score)
             .clamp(0.0, 10.0);
-        let reason = req
-            .reason
-            .clone()
-            .unwrap_or_else(|| format!("Paper {} via {}", side_norm, self.portfolio.assigned_manager));
+        let reason = req.reason.clone().unwrap_or_else(|| {
+            format!(
+                "Paper {} via {}",
+                side_norm, self.portfolio.assigned_manager
+            )
+        });
 
         let audit = TradeDecisionAudit::review_with_market(
             "strat_cyan_momentum_alpha",
@@ -857,7 +858,8 @@ fn parse_f64_field(val: Option<&Value>) -> Option<f64> {
 }
 
 pub fn parse_kraken_ticker_json(raw: &str, now_unix: u64) -> Result<Vec<MarketQuote>, String> {
-    let parsed: Value = serde_json::from_str(raw).map_err(|e| format!("Invalid Kraken JSON: {e}"))?;
+    let parsed: Value =
+        serde_json::from_str(raw).map_err(|e| format!("Invalid Kraken JSON: {e}"))?;
     if let Some(errors) = parsed["error"].as_array() {
         if !errors.is_empty() {
             return Err(format!("Kraken API error: {:?}", errors));
@@ -955,7 +957,11 @@ async fn curl_get(url: &str) -> Result<String, String> {
         .map_err(|e| format!("Failed spawning curl: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("curl failed ({}): {}", output.status, stderr.trim()));
+        return Err(format!(
+            "curl failed ({}): {}",
+            output.status,
+            stderr.trim()
+        ));
     }
     String::from_utf8(output.stdout).map_err(|e| format!("Non-UTF8 response: {e}"))
 }
@@ -978,7 +984,11 @@ async fn fetch_live_quotes(now_unix: u64) -> Result<Vec<MarketQuote>, String> {
     Ok(vec![sol_quote])
 }
 
-async fn refresh_market_and_evaluate(engine: &SharedEngine, force_fetch: bool, allow_execute: bool) -> Value {
+async fn refresh_market_and_evaluate(
+    engine: &SharedEngine,
+    force_fetch: bool,
+    allow_execute: bool,
+) -> Value {
     let now_unix = now_unix_secs();
     let should_fetch = {
         let guard = engine.read().await;
@@ -1319,7 +1329,10 @@ async fn post_paper_reset(
 
 fn parse_env_bool(key: &str, default_val: bool) -> bool {
     match std::env::var(key) {
-        Ok(val) => !matches!(val.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"),
+        Ok(val) => !matches!(
+            val.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no"
+        ),
         Err(_) => default_val,
     }
 }
@@ -1345,7 +1358,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dry_run = match std::env::var("KUROSHIO_TRADER_DRY_RUN")
         .or_else(|_| std::env::var("CHARTER_DRY_RUN"))
     {
-        Ok(val) => !matches!(val.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
+        Ok(val) => !matches!(
+            val.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
         Err(_) => true,
     };
 
@@ -1512,7 +1528,9 @@ mod tests {
                 spread_bps: 3.0,
                 timestamp_unix: 1_795_540_000 + idx as u64 * 30,
             };
-            engine.ingest_quotes(vec![quote], 1_795_540_000 + idx as u64 * 30).unwrap();
+            engine
+                .ingest_quotes(vec![quote], 1_795_540_000 + idx as u64 * 30)
+                .unwrap();
         }
         assert_eq!(engine.indicators.proposed_action, "Buy");
         assert!(engine.indicators.conviction_score >= 6.5);
@@ -1556,7 +1574,9 @@ mod tests {
             spread_bps: 5.7,
             timestamp_unix: 1_795_540_000,
         };
-        engine.ingest_quotes(vec![initial_quote], 1_795_540_000).unwrap();
+        engine
+            .ingest_quotes(vec![initial_quote], 1_795_540_000)
+            .unwrap();
 
         let buy_res = engine.execute_paper_order(
             &PaperOrderInput {
@@ -1587,7 +1607,9 @@ mod tests {
             spread_bps: 5.0,
             timestamp_unix: 1_795_540_100,
         };
-        engine.ingest_quotes(vec![higher_quote], 1_795_540_100).unwrap();
+        engine
+            .ingest_quotes(vec![higher_quote], 1_795_540_100)
+            .unwrap();
 
         let sell_res = engine.execute_paper_order(
             &PaperOrderInput {

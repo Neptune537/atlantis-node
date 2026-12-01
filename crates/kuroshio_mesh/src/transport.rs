@@ -348,7 +348,12 @@ impl RollbackNetcodeMeshBridge {
         frame_number: u64,
         remote_hash: &[u8; 32],
     ) -> Result<(), Option<RollbackSnapshot>> {
-        match self.history.iter().rev().find(|s| s.frame_number == frame_number) {
+        match self
+            .history
+            .iter()
+            .rev()
+            .find(|s| s.frame_number == frame_number)
+        {
             Some(snap) if &snap.state_hash == remote_hash => Ok(()),
             Some(snap) => Err(Some(snap.clone())),
             None => Err(None),

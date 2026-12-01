@@ -399,7 +399,9 @@ impl DaoGovernanceEngine {
             .ok_or_else(|| SolanaProgramError::ProposalNotActive(proposal_id.to_string()))?;
 
         if proposal.state != ProposalState::Active || current_timestamp > proposal.voting_ends_at {
-            return Err(SolanaProgramError::ProposalNotActive(proposal_id.to_string()));
+            return Err(SolanaProgramError::ProposalNotActive(
+                proposal_id.to_string(),
+            ));
         }
 
         if proposal.voted_principals.contains(voter_pubkey) {
@@ -532,7 +534,11 @@ impl DaoGovernanceEngine {
             });
         }
 
-        if current_timestamp > proposal.voting_ends_at.saturating_add(expiration_grace_period) {
+        if current_timestamp
+            > proposal
+                .voting_ends_at
+                .saturating_add(expiration_grace_period)
+        {
             proposal.state = ProposalState::Expired;
             return Ok(ProposalState::Expired);
         }
@@ -811,8 +817,12 @@ impl NautpakEnvelope {
         let asset_id_len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
         pos += 4;
 
-        let asset_end = pos.checked_add(asset_id_len).ok_or(SolanaProgramError::InvalidNautpakHeader)?;
-        let len_end = asset_end.checked_add(8).ok_or(SolanaProgramError::InvalidNautpakHeader)?;
+        let asset_end = pos
+            .checked_add(asset_id_len)
+            .ok_or(SolanaProgramError::InvalidNautpakHeader)?;
+        let len_end = asset_end
+            .checked_add(8)
+            .ok_or(SolanaProgramError::InvalidNautpakHeader)?;
         if bytes.len() < len_end {
             return Err(SolanaProgramError::InvalidNautpakHeader);
         }

@@ -195,8 +195,10 @@ impl ClubFortressAnchor {
             required_control_permission: "STUDIO_ARCHITECT".to_string(),
         };
 
-        self.rooms.insert(theater_room.room_id.clone(), theater_room);
-        self.rooms.insert(council_room.room_id.clone(), council_room);
+        self.rooms
+            .insert(theater_room.room_id.clone(), theater_room);
+        self.rooms
+            .insert(council_room.room_id.clone(), council_room);
         self.rooms.insert(team_office.room_id.clone(), team_office);
         self.rooms.insert(studio_room.room_id.clone(), studio_room);
         self
@@ -448,14 +450,18 @@ impl StudioPairTopology {
             node_id: l_id,
             did: lumeria_did.into(),
             aspect: StudioNodeAspect::LumeriaVisualGameNode,
-            platform_target: "Android Native APK (Vulkan 1.3 / wgpu / OpenXR) & Chrome WebXR".to_string(),
+            platform_target: "Android Native APK (Vulkan 1.3 / wgpu / OpenXR) & Chrome WebXR"
+                .to_string(),
             primary_endpoint: format!("ws://{}:9001/ws", host),
             secondary_endpoint: Some(format!("http://{}:8081", host)),
             responsibilities: vec![
-                "Clustered Forward+ (3,456 cells) & Cook-Torrance GGX PBR Visual Rendering".to_string(),
-                "3D Gaussian Splatting (4-pass LSD Radix Sort) & Procedural Craft Rendering".to_string(),
+                "Clustered Forward+ (3,456 cells) & Cook-Torrance GGX PBR Visual Rendering"
+                    .to_string(),
+                "3D Gaussian Splatting (4-pass LSD Radix Sort) & Procedural Craft Rendering"
+                    .to_string(),
                 "60Hz/90Hz/120Hz Deterministic Game Physics (Pacejka & Combined-Arms)".to_string(),
-                "Nautilus 64-bit ECEF Geodesic World & Camera-Relative 32-bit Origin Shifting".to_string(),
+                "Nautilus 64-bit ECEF Geodesic World & Camera-Relative 32-bit Origin Shifting"
+                    .to_string(),
                 "Quest 3 / Android 6DOF Spatial Raycast Pointing & Diegetic Studio HUD".to_string(),
             ],
         };
@@ -464,15 +470,20 @@ impl StudioPairTopology {
             node_id: a_id,
             did: atlantis_did.into(),
             aspect: StudioNodeAspect::AtlantisSoundProcessNode,
-            platform_target: "Raspberry Pi Local Server (Atlantis Home Node + Sebastian Supervisor)".to_string(),
+            platform_target:
+                "Raspberry Pi Local Server (Atlantis Home Node + Sebastian Supervisor)".to_string(),
             primary_endpoint: format!("ws://{}:9001/ws", host),
             secondary_endpoint: Some(format!("http://{}:8081", host)),
             responsibilities: vec![
-                "24/7 Seven Daughters Siren Frequency Audio Stream & Sabine RT60 Acoustic Engine".to_string(),
-                "OpenRaft Consensus State Machine & Execution Rail WebSocket (Port 9001)".to_string(),
-                "Tide Double-Entry Ledger, Coral Escrow Vaults & Marketplace API (Port 8081)".to_string(),
+                "24/7 Seven Daughters Siren Frequency Audio Stream & Sabine RT60 Acoustic Engine"
+                    .to_string(),
+                "OpenRaft Consensus State Machine & Execution Rail WebSocket (Port 9001)"
+                    .to_string(),
+                "Tide Double-Entry Ledger, Coral Escrow Vaults & Marketplace API (Port 8081)"
+                    .to_string(),
                 "RFC 5050 DTN Store-and-Forward Bundle Spooling & SQLite Persistence".to_string(),
-                "Local AI Gate (mDNS ZeroConf) & Sebastian 1Hz Hardware PoH Canary Supervision".to_string(),
+                "Local AI Gate (mDNS ZeroConf) & Sebastian 1Hz Hardware PoH Canary Supervision"
+                    .to_string(),
             ],
         };
 
@@ -490,7 +501,13 @@ impl StudioPairTopology {
     pub fn verify_studio_separation(&self) -> bool {
         self.lumeria_visual_game_node.aspect == StudioNodeAspect::LumeriaVisualGameNode
             && self.atlantis_sound_process_node.aspect == StudioNodeAspect::AtlantisSoundProcessNode
-            && self.lumeria_visual_game_node.did.starts_with("did:atlantis:")
-            && self.atlantis_sound_process_node.did.starts_with("did:atlantis:")
+            && self
+                .lumeria_visual_game_node
+                .did
+                .starts_with("did:atlantis:")
+            && self
+                .atlantis_sound_process_node
+                .did
+                .starts_with("did:atlantis:")
     }
 }

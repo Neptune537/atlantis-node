@@ -209,7 +209,10 @@ impl StreamedNautpakCacheManager {
         let path = self.cache_dir.join(&envelope_file);
         if !path.exists() {
             self.stats.misses = self.stats.misses.saturating_add(1);
-            return Err(format!("Asset not present in local nautpak cache: {}", asset_uri));
+            return Err(format!(
+                "Asset not present in local nautpak cache: {}",
+                asset_uri
+            ));
         }
 
         let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
@@ -276,7 +279,8 @@ impl StreamedNautpakCacheManager {
             if let Some(meta) = self.index.remove(uri) {
                 let p = self.cache_dir.join(&meta.envelope_file);
                 let _ = std::fs::remove_file(p);
-                self.stats.bytes_on_disk = self.stats.bytes_on_disk.saturating_sub(meta.on_disk_bytes);
+                self.stats.bytes_on_disk =
+                    self.stats.bytes_on_disk.saturating_sub(meta.on_disk_bytes);
                 self.stats.evictions = self.stats.evictions.saturating_add(1);
                 active_slots = active_slots.saturating_sub(1);
             }
@@ -297,7 +301,8 @@ impl StreamedNautpakCacheManager {
             if let Some(meta) = self.index.remove(&uri) {
                 let p = self.cache_dir.join(&meta.envelope_file);
                 let _ = std::fs::remove_file(p);
-                self.stats.bytes_on_disk = self.stats.bytes_on_disk.saturating_sub(meta.on_disk_bytes);
+                self.stats.bytes_on_disk =
+                    self.stats.bytes_on_disk.saturating_sub(meta.on_disk_bytes);
                 self.stats.evictions = self.stats.evictions.saturating_add(1);
             }
         }
@@ -365,8 +370,12 @@ mod tests {
 
         {
             let mut mgr = StreamedNautpakCacheManager::new(vault.clone(), &temp_dir, 2);
-            let env_a = vault.seal_asset("venue_a", did, [0x01; 12], raw_splat_a).unwrap();
-            let env_b = vault.seal_asset("venue_b", did, [0x02; 12], raw_splat_b).unwrap();
+            let env_a = vault
+                .seal_asset("venue_a", did, [0x01; 12], raw_splat_a)
+                .unwrap();
+            let env_b = vault
+                .seal_asset("venue_b", did, [0x02; 12], raw_splat_b)
+                .unwrap();
 
             let path_a = mgr
                 .store_sealed_envelope("nautpak://venues/alpha.splat", &env_a)
@@ -401,7 +410,9 @@ mod tests {
                 .is_err());
 
             // Storing charlie with max_cached_files=2 must evict bravo (LRU), keeping alpha!
-            let env_c = vault.seal_asset("venue_c", did, [0x03; 12], raw_splat_c).unwrap();
+            let env_c = vault
+                .seal_asset("venue_c", did, [0x03; 12], raw_splat_c)
+                .unwrap();
             restarted
                 .store_sealed_envelope("nautpak://venues/charlie.splat", &env_c)
                 .unwrap();
@@ -428,15 +439,21 @@ mod tests {
 
         let payload_1 = vec![0xABu8; 800];
         let payload_2 = vec![0xCDu8; 800];
-        let env_1 = vault.seal_asset("asset_1", did, [0x11; 12], &payload_1).unwrap();
-        let env_2 = vault.seal_asset("asset_2", did, [0x22; 12], &payload_2).unwrap();
+        let env_1 = vault
+            .seal_asset("asset_1", did, [0x11; 12], &payload_1)
+            .unwrap();
+        let env_2 = vault
+            .seal_asset("asset_2", did, [0x22; 12], &payload_2)
+            .unwrap();
 
         // Budget of 1024 bytes fits one 800B envelope, not two
         let mut mgr = StreamedNautpakCacheManager::with_byte_budget(vault, &temp_dir, 16, 1024);
-        mgr.store_sealed_envelope("nautpak://a1.splat", &env_1).unwrap();
+        mgr.store_sealed_envelope("nautpak://a1.splat", &env_1)
+            .unwrap();
         assert!(mgr.contains("nautpak://a1.splat"));
 
-        mgr.store_sealed_envelope("nautpak://a2.splat", &env_2).unwrap();
+        mgr.store_sealed_envelope("nautpak://a2.splat", &env_2)
+            .unwrap();
         assert!(!mgr.contains("nautpak://a1.splat"));
         assert!(mgr.contains("nautpak://a2.splat"));
         assert!(mgr.stats.bytes_on_disk <= 1024);

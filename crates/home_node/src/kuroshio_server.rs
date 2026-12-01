@@ -533,10 +533,7 @@ async fn get_live_mp3(State(state): State<Arc<KuroshioServerState>>) -> impl Int
     let stripped = PureRustRadioEngine::skip_id3v2_header(&raw).to_vec();
     (
         StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("audio/mpeg"),
-        )],
+        [(header::CONTENT_TYPE, HeaderValue::from_static("audio/mpeg"))],
         Body::from(stripped),
     )
 }
@@ -545,10 +542,7 @@ async fn get_latest_reel_mp4(State(state): State<Arc<KuroshioServerState>>) -> i
     let raw = state.latest_reel_mp4.lock().expect("reel mutex").clone();
     (
         StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("video/mp4"),
-        )],
+        [(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"))],
         Body::from(raw),
     )
 }
@@ -631,8 +625,15 @@ mod tests {
         }
         let ducked = PureRustRadioEngine::sidechain_duck_bed_pcm(&bed, &speech, 0.25, 0.1);
         assert_eq!(ducked.len(), bed.len());
-        assert!(ducked[32] < 0.35, "expected ducked level < 0.35, got {}", ducked[32]);
-        assert!(ducked[63] > ducked[32], "expected recovery after speech ended");
+        assert!(
+            ducked[32] < 0.35,
+            "expected ducked level < 0.35, got {}",
+            ducked[32]
+        );
+        assert!(
+            ducked[63] > ducked[32],
+            "expected recovery after speech ended"
+        );
     }
 
     #[test]
@@ -718,7 +719,8 @@ mod tests {
             ecef_pos: [50_000.0, 200.0, 300.0],
             ..near
         };
-        let visible = SpatialAoiFilter::filter_within_radius_ecef([0.0, 0.0, 0.0], &[near, far], 1_000.0);
+        let visible =
+            SpatialAoiFilter::filter_within_radius_ecef([0.0, 0.0, 0.0], &[near, far], 1_000.0);
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].entity_id, 11);
 

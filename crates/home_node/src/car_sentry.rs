@@ -124,12 +124,18 @@ impl VehicleSentryPacket {
     }
 
     /// Verifies that the sentry packet signature matches the vehicle identity pubkey.
-    pub fn verify_signature(&self, identity: &PearlEnclaveIdentity) -> Result<bool, AtlantisProtocolError> {
+    pub fn verify_signature(
+        &self,
+        identity: &PearlEnclaveIdentity,
+    ) -> Result<bool, AtlantisProtocolError> {
         self.verify_signature_for_did(identity.did())
     }
 
     /// Verifies the inner Ed25519 signature against any claimed `did:atlantis:...` public identifier.
-    pub fn verify_signature_for_did(&self, sender_did: &str) -> Result<bool, AtlantisProtocolError> {
+    pub fn verify_signature_for_did(
+        &self,
+        sender_did: &str,
+    ) -> Result<bool, AtlantisProtocolError> {
         let digest = Self::canonical_digest(
             &self.vehicle_id,
             self.timestamp_epoch_sec,
@@ -139,7 +145,11 @@ impl VehicleSentryPacket {
             self.speed_kmh,
             self.trigger,
         );
-        Ok(PearlEnclaveIdentity::verify_raw_digest(sender_did, &digest, &self.signature))
+        Ok(PearlEnclaveIdentity::verify_raw_digest(
+            sender_did,
+            &digest,
+            &self.signature,
+        ))
     }
 }
 
@@ -298,7 +308,10 @@ impl EncryptedLoraMeshEnvelope {
     }
 
     /// Verifies the outer Ed25519 signature, AEAD + AAD integrity, and inner `VehicleSentryPacket` signature.
-    pub fn verify_and_open(&self, aead_key: &[u8; 32]) -> Result<VehicleSentryPacket, AtlantisProtocolError> {
+    pub fn verify_and_open(
+        &self,
+        aead_key: &[u8; 32],
+    ) -> Result<VehicleSentryPacket, AtlantisProtocolError> {
         if self.version != Self::CURRENT_VERSION {
             return Err(AtlantisProtocolError::CryptoError(format!(
                 "Unsupported envelope version {}",
@@ -352,7 +365,9 @@ impl EncryptedLoraMeshEnvelope {
                 },
             )
             .map_err(|_| {
-                AtlantisProtocolError::CryptoError("ChaCha20-Poly1305 AEAD decryption/AAD check failed".into())
+                AtlantisProtocolError::CryptoError(
+                    "ChaCha20-Poly1305 AEAD decryption/AAD check failed".into(),
+                )
             })?;
 
         let packet: VehicleSentryPacket = serde_json::from_slice(&plaintext)
@@ -597,15 +612,9 @@ mod tests {
             LoraTransportRail::PublicMeshtasticMqtt,
             LoraTransportRail::SovereignZeroTrustRelay,
         ] {
-            let env = EncryptedLoraMeshEnvelope::seal(
-                &identity,
-                &aead_key,
-                &packet,
-                1,
-                rail,
-                &policy,
-            )
-            .expect("seal succeeds");
+            let env =
+                EncryptedLoraMeshEnvelope::seal(&identity, &aead_key, &packet, 1, rail, &policy)
+                    .expect("seal succeeds");
 
             // Privacy verification: outer serialized JSON must never leak raw lat/lon
             let outer_json = serde_json::to_string(&env).expect("serialize");
@@ -652,13 +661,23 @@ mod tests {
         .unwrap();
 
         let rec1 = gate
-            .ingest_envelope(env1.clone(), Some("!a1b2c3d4".to_string()), Some(-98), Some(7.5))
+            .ingest_envelope(
+                env1.clone(),
+                Some("!a1b2c3d4".to_string()),
+                Some(-98),
+                Some(7.5),
+            )
             .expect("initial packet accepted");
         assert_eq!(rec1.packet_nonce, 10);
-        assert!(matches!(rec1.public_location, PublicLocationDisclosure::Hidden));
+        assert!(matches!(
+            rec1.public_location,
+            PublicLocationDisclosure::Hidden
+        ));
 
         // 1. Replay same nonce (10) -> rejected
-        assert!(gate.ingest_envelope(env1.clone(), None, None, None).is_err());
+        assert!(gate
+            .ingest_envelope(env1.clone(), None, None, None)
+            .is_err());
 
         // 2. Replay older nonce (9) -> rejected
         let env_old = EncryptedLoraMeshEnvelope::seal(
@@ -685,15 +704,23 @@ mod tests {
 
         let mut tampered_nonce = env2.clone();
         tampered_nonce.packet_nonce = 12;
-        assert!(gate.ingest_envelope(tampered_nonce, None, None, None).is_err());
+        assert!(gate
+            .ingest_envelope(tampered_nonce, None, None, None)
+            .is_err());
 
         let mut tampered_ts = env2.clone();
         tampered_ts.timestamp_epoch_sec += 1;
         assert!(gate.ingest_envelope(tampered_ts, None, None, None).is_err());
 
         let mut tampered_ct = env2.clone();
-        let flip = if tampered_ct.ciphertext_hex.starts_with('0') { '1' } else { '0' };
-        tampered_ct.ciphertext_hex.replace_range(0..1, &flip.to_string());
+        let flip = if tampered_ct.ciphertext_hex.starts_with('0') {
+            '1'
+        } else {
+            '0'
+        };
+        tampered_ct
+            .ciphertext_hex
+            .replace_range(0..1, &flip.to_string());
         assert!(gate.ingest_envelope(tampered_ct, None, None, None).is_err());
 
         assert_eq!(gate.records.len(), 1);

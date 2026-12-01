@@ -16,7 +16,7 @@ pub struct TradeDecisionAudit {
     pub proposed_action: String, // "Buy", "Sell", "Hold"
     pub conviction_score: f64,
     pub debate_summary: String,
-    
+
     // Quantitative factors
     pub entry_price: f64,
     pub recommended_size_sol: f64,
@@ -24,7 +24,7 @@ pub struct TradeDecisionAudit {
     pub expected_win_rate_pct: f64,
     pub stop_loss_pct: f64,
     pub take_profit_pct: f64,
-    
+
     // Agentic consensus verdict
     pub agent_review_verdict: AgentVerdict,
     pub agent_reasoning: String,
@@ -54,7 +54,11 @@ impl TradeDecisionAudit {
     ) -> Self {
         // Strict risk-management agent guardrail:
         // Reject trade if network/swap fee consumes > 1.5% of position size
-        let fee_ratio = if size_sol > 0.0 { fee_sol / size_sol } else { 0.0 };
+        let fee_ratio = if size_sol > 0.0 {
+            fee_sol / size_sol
+        } else {
+            0.0
+        };
 
         let (verdict, reasoning) = if action == "Hold" {
             (
@@ -141,7 +145,10 @@ mod tests {
             0.005,
             "VWAP discount and RSI oversold",
         );
-        assert_eq!(audit.agent_review_verdict, AgentVerdict::ApprovedForExecution);
+        assert_eq!(
+            audit.agent_review_verdict,
+            AgentVerdict::ApprovedForExecution
+        );
         assert_eq!(audit.pair_symbol, "SOL/USDC");
         assert!((audit.entry_price - 69.10).abs() < f64::EPSILON);
     }
@@ -158,7 +165,10 @@ mod tests {
             0.02,
             "High fee test",
         );
-        assert_eq!(audit.agent_review_verdict, AgentVerdict::VetoedHighFeeOrSlippage);
+        assert_eq!(
+            audit.agent_review_verdict,
+            AgentVerdict::VetoedHighFeeOrSlippage
+        );
     }
 
     #[test]
@@ -173,7 +183,10 @@ mod tests {
             0.005,
             "Weak signal test",
         );
-        assert_eq!(audit.agent_review_verdict, AgentVerdict::VetoedLowConviction);
+        assert_eq!(
+            audit.agent_review_verdict,
+            AgentVerdict::VetoedLowConviction
+        );
     }
 
     #[test]

@@ -13,12 +13,14 @@ use uuid::Uuid;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod durable;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod durable;
 pub mod privacy_pool;
 /// Opt-in integer, asset-isolated staging engine. Legacy databases are not auto-migrated.
 pub mod v2;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod durable;
-pub use privacy_pool::{AtlantisPrivacyPool, PrivacyDepositNote, PrivacyPoolError, PrivacyPoolManager, ZkWithdrawProof};
+pub use privacy_pool::{
+    AtlantisPrivacyPool, PrivacyDepositNote, PrivacyPoolError, PrivacyPoolManager, ZkWithdrawProof,
+};
 
 #[derive(Debug, Error)]
 pub enum LedgerError {
@@ -138,8 +140,10 @@ impl TideLedgerEngine {
             .ok_or(LedgerError::AccountNotFound(debit_account))?;
 
         let recipient_bal = self.balances.get(&credit_account).copied().unwrap_or(0.0);
-        if !sender_bal.is_finite() || sender_bal < 0.0
-            || !recipient_bal.is_finite() || recipient_bal < 0.0
+        if !sender_bal.is_finite()
+            || sender_bal < 0.0
+            || !recipient_bal.is_finite()
+            || recipient_bal < 0.0
             || !(recipient_bal + amount).is_finite()
         {
             return Err(LedgerError::AuditInvariantViolation);
@@ -292,9 +296,7 @@ impl TideLedgerEngine {
         let mut stmt = conn
             .prepare("SELECT key, value FROM metadata WHERE key = 'burn_sink_account'")
             .map_err(|e| LedgerError::DatabaseError(e.to_string()))?;
-        let burn_id_str: Option<String> = stmt
-            .query_row([], |row| row.get(1))
-            .ok();
+        let burn_id_str: Option<String> = stmt.query_row([], |row| row.get(1)).ok();
 
         let burn_id = burn_id_str
             .and_then(|s| Uuid::parse_str(&s).ok())
@@ -347,12 +349,30 @@ impl TideLedgerEngine {
                     let asset_str: String = row.get(5)?;
                     let locked_amount: f64 = row.get(6)?;
                     let status_str: String = row.get(7)?;
-                    Ok((id_str, job_str, buyer_str, worker_str, treasury_str, asset_str, locked_amount, status_str))
+                    Ok((
+                        id_str,
+                        job_str,
+                        buyer_str,
+                        worker_str,
+                        treasury_str,
+                        asset_str,
+                        locked_amount,
+                        status_str,
+                    ))
                 })
                 .map_err(|e| LedgerError::DatabaseError(e.to_string()))?;
 
             for row in escrow_rows.flatten() {
-                let (id_str, job_str, buyer_str, worker_str, treasury_str, asset_str, locked_amount, status_str) = row;
+                let (
+                    id_str,
+                    job_str,
+                    buyer_str,
+                    worker_str,
+                    treasury_str,
+                    asset_str,
+                    locked_amount,
+                    status_str,
+                ) = row;
                 if let (Ok(id), Ok(job_id), Ok(buyer_account), Ok(club_treasury_account)) = (
                     Uuid::parse_str(&id_str),
                     Uuid::parse_str(&job_str),
@@ -372,16 +392,19 @@ impl TideLedgerEngine {
                         "Refunded" => EscrowStatus::Refunded,
                         _ => EscrowStatus::AuthorizedLocked,
                     };
-                    escrows.insert(id, CoralEscrowVault {
+                    escrows.insert(
                         id,
-                        job_id,
-                        buyer_account,
-                        worker_account,
-                        club_treasury_account,
-                        asset,
-                        locked_amount,
-                        status,
-                    });
+                        CoralEscrowVault {
+                            id,
+                            job_id,
+                            buyer_account,
+                            worker_account,
+                            club_treasury_account,
+                            asset,
+                            locked_amount,
+                            status,
+                        },
+                    );
                 }
             }
         }
@@ -713,7 +736,8 @@ impl TideLedgerEngine {
         let mut seen_transactions = HashSet::new();
 
         for tx in &self.transactions {
-            if tx.amount <= 0.0 || !tx.amount.is_finite()
+            if tx.amount <= 0.0
+                || !tx.amount.is_finite()
                 || tx.debit_account == tx.credit_account
                 || !seen_transactions.insert(tx.id)
                 || !self.balances.contains_key(&tx.debit_account)
@@ -741,9 +765,11 @@ impl TideLedgerEngine {
             .filter(|v| v.status == EscrowStatus::AuthorizedLocked)
             .map(|v| v.locked_amount)
             .sum();
-        if self.escrows.values().any(|v| !v.locked_amount.is_finite()
-            || v.locked_amount < 0.0
-            || (v.status == EscrowStatus::AuthorizedLocked && v.locked_amount == 0.0)) {
+        if self.escrows.values().any(|v| {
+            !v.locked_amount.is_finite()
+                || v.locked_amount < 0.0
+                || (v.status == EscrowStatus::AuthorizedLocked && v.locked_amount == 0.0)
+        }) {
             return Err(LedgerError::AuditInvariantViolation);
         }
 
