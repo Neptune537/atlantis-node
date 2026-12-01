@@ -1,8 +1,8 @@
 use kuroshio_mqtt_rf::*;
+use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use serde::{Deserialize, Serialize};
 
 /// Compact 915MHz LoRa RF Emergency Broadcast Packet (Wire representation)
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,7 +25,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match mode {
         "broker" => {
-            let port = args.get(2).and_then(|s| s.parse::<u16>().ok()).unwrap_or(1883);
+            let port = args
+                .get(2)
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(1883);
             let bind_addr: SocketAddr = format!("0.0.0.0:{}", port).parse()?;
             let (broker, mut rx) = MqttBroker::new();
 
@@ -34,7 +37,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let rf = RfAntennaTransceiver::new("/dev/spidev0.0", 915.0);
                 println!("[*] RF Antenna Listener subscribed to MQTT bus (kuroshio/rf/#, atlantis/siren/#)...");
                 while let Ok(msg) = rx.recv().await {
-                    if msg.topic.starts_with("kuroshio/rf") || msg.topic.starts_with("atlantis/siren") {
+                    if msg.topic.starts_with("kuroshio/rf")
+                        || msg.topic.starts_with("atlantis/siren")
+                    {
                         println!("\n⚡ [RF TRIGGER CAPTURED VIA MQTT]");
                         println!("   Topic   : {}", msg.topic);
                         println!("   Payload : {} bytes", msg.payload.len());
@@ -50,7 +55,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "publish" => {
             let broker_host = args.get(2).map(|s| s.as_str()).unwrap_or("127.0.0.1:1883");
-            let topic = args.get(3).map(|s| s.as_str()).unwrap_or("kuroshio/rf/transmit");
+            let topic = args
+                .get(3)
+                .map(|s| s.as_str())
+                .unwrap_or("kuroshio/rf/transmit");
             println!(">> Connecting to MQTT Broker at {}...", broker_host);
 
             let mut stream = TcpStream::connect(broker_host).await?;
@@ -84,7 +92,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
 
             let payload = serde_json::to_vec(&packet)?;
-            println!(">> Publishing {} bytes to topic `{}`...", payload.len(), topic);
+            println!(
+                ">> Publishing {} bytes to topic `{}`...",
+                payload.len(),
+                topic
+            );
 
             // 3. Send PUBLISH
             let pub_pkt = encode_publish(topic, &payload);
