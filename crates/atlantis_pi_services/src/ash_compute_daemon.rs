@@ -114,7 +114,12 @@ async fn handle_splat_sort(
         guard.execute_radix_sort(task)
     })
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Compute task panicked: {}", e)))?;
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Compute task panicked: {}", e),
+        )
+    })?;
 
     state.total_jobs_completed.fetch_add(1, Ordering::Relaxed);
     state
@@ -140,7 +145,8 @@ async fn run_ws_session(mut socket: WebSocket, state: Arc<DaemonState>) {
                         .splat_positions_ecef
                         .as_ref()
                         .map(|v| v.len())
-                        .unwrap_or_else(|| task.splat_positions.len()) as u64;
+                        .unwrap_or_else(|| task.splat_positions.len())
+                        as u64;
                     let state_cloned = Arc::clone(&state);
                     let res = tokio::task::spawn_blocking(move || {
                         let guard = state_cloned.compute.lock().unwrap();
@@ -168,7 +174,10 @@ async fn run_ws_session(mut socket: WebSocket, state: Arc<DaemonState>) {
                 }
                 Err(e) => {
                     let _ = socket
-                        .send(Message::Text(format!("{{\"error\":\"Invalid SplatSortTask: {}\"}}", e)))
+                        .send(Message::Text(format!(
+                            "{{\"error\":\"Invalid SplatSortTask: {}\"}}",
+                            e
+                        )))
                         .await;
                 }
             },
@@ -199,7 +208,11 @@ fn run_oneshot_benchmark(compute: &AshVulkanEdgeCompute) {
         println!(
             "       - {} [{}] driver={} dumb_buf={} prime={} connectors={} crtcs={}",
             node.path,
-            if node.is_render_node { "render" } else { "card" },
+            if node.is_render_node {
+                "render"
+            } else {
+                "card"
+            },
             node.driver_name,
             node.supports_dumb_buffer,
             node.supports_prime,
@@ -289,10 +302,7 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    async fn send_http_request(
-        addr: std::net::SocketAddr,
-        req: &str,
-    ) -> (u16, String) {
+    async fn send_http_request(addr: std::net::SocketAddr, req: &str) -> (u16, String) {
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         stream.write_all(req.as_bytes()).await.unwrap();
         stream.flush().await.unwrap();
@@ -323,7 +333,10 @@ mod tests {
         // 1. GET /health
         let (status, health_body) = send_http_request(
             addr,
-            &format!("GET /health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", addr),
+            &format!(
+                "GET /health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                addr
+            ),
         )
         .await;
         assert_eq!(status, 200);

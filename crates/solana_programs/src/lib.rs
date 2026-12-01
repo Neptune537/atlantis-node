@@ -169,12 +169,18 @@ impl CyanToken2022Mint {
     }
 
     /// Mints CYAN tokens while strictly enforcing `mint_authority` and `MAX_CYAN_TOKEN_SUPPLY`.
-    pub fn mint_to(&mut self, caller_authority: &str, amount: u64) -> Result<u64, SolanaProgramError> {
+    pub fn mint_to(
+        &mut self,
+        caller_authority: &str,
+        amount: u64,
+    ) -> Result<u64, SolanaProgramError> {
         if !self.minting_enabled {
             return Err(SolanaProgramError::MintDisabled);
         }
         if caller_authority != self.mint_authority {
-            return Err(SolanaProgramError::Unauthorized(caller_authority.to_string()));
+            return Err(SolanaProgramError::Unauthorized(
+                caller_authority.to_string(),
+            ));
         }
         let new_supply = self.current_supply.checked_add(amount).ok_or(
             SolanaProgramError::MaxSupplyExceeded {
@@ -203,9 +209,14 @@ impl CyanToken2022Mint {
     }
 
     /// Harvests accumulated Token-2022 transfer fees into the DAO Treasury.
-    pub fn harvest_withheld_fees(&mut self, caller_authority: &str) -> Result<u64, SolanaProgramError> {
+    pub fn harvest_withheld_fees(
+        &mut self,
+        caller_authority: &str,
+    ) -> Result<u64, SolanaProgramError> {
         if caller_authority != self.transfer_fee_config.withdraw_withheld_authority {
-            return Err(SolanaProgramError::Unauthorized(caller_authority.to_string()));
+            return Err(SolanaProgramError::Unauthorized(
+                caller_authority.to_string(),
+            ));
         }
         let harvested = self.withheld_fees_accumulated;
         self.withheld_fees_accumulated = 0;
@@ -388,7 +399,9 @@ impl DaoGovernanceEngine {
             .ok_or_else(|| SolanaProgramError::ProposalNotActive(proposal_id.to_string()))?;
 
         if proposal.state != ProposalState::Active || current_timestamp > proposal.voting_ends_at {
-            return Err(SolanaProgramError::ProposalNotActive(proposal_id.to_string()));
+            return Err(SolanaProgramError::ProposalNotActive(
+                proposal_id.to_string(),
+            ));
         }
 
         if proposal.voted_principals.contains(voter_pubkey) {
@@ -436,7 +449,9 @@ impl DaoGovernanceEngine {
             .ok_or_else(|| SolanaProgramError::ProposalNotActive(proposal_id.to_string()))?;
 
         if proposal.state != ProposalState::Active || current_timestamp > proposal.voting_ends_at {
-            return Err(SolanaProgramError::ProposalNotActive(proposal_id.to_string()));
+            return Err(SolanaProgramError::ProposalNotActive(
+                proposal_id.to_string(),
+            ));
         }
 
         if !voter_stake_account.qualifies_for_subscription()
@@ -481,14 +496,15 @@ impl DaoGovernanceEngine {
     /// Even if whales stake millions of dollars, the entire Staking pillar cannot contribute more than
     /// `stake_pillar_weight_bps` (3,333 bps = 33.33%) toward final passage.
     pub fn calculate_composite_approval_bps(&self, proposal: &DaoProposal) -> u64 {
-        let stake_contribution =
-            (proposal.staking_tally.approval_bps() * self.stake_pillar_weight_bps) / TOTAL_BASIS_POINTS;
-        let platform_contribution =
-            (proposal.platform_tally.approval_bps() * self.platform_pillar_weight_bps)
-                / TOTAL_BASIS_POINTS;
-        let community_contribution =
-            (proposal.community_tally.approval_bps() * self.community_pillar_weight_bps)
-                / TOTAL_BASIS_POINTS;
+        let stake_contribution = (proposal.staking_tally.approval_bps()
+            * self.stake_pillar_weight_bps)
+            / TOTAL_BASIS_POINTS;
+        let platform_contribution = (proposal.platform_tally.approval_bps()
+            * self.platform_pillar_weight_bps)
+            / TOTAL_BASIS_POINTS;
+        let community_contribution = (proposal.community_tally.approval_bps()
+            * self.community_pillar_weight_bps)
+            / TOTAL_BASIS_POINTS;
 
         stake_contribution + platform_contribution + community_contribution
     }
@@ -518,7 +534,11 @@ impl DaoGovernanceEngine {
             });
         }
 
-        if current_timestamp > proposal.voting_ends_at.saturating_add(expiration_grace_period) {
+        if current_timestamp
+            > proposal
+                .voting_ends_at
+                .saturating_add(expiration_grace_period)
+        {
             proposal.state = ProposalState::Expired;
             return Ok(ProposalState::Expired);
         }
@@ -533,9 +553,10 @@ impl DaoGovernanceEngine {
         }
 
         // Compute weighted approval locally before mutating
-        let stake_bps =
-            (proposal.staking_tally.approval_bps() * self.stake_pillar_weight_bps) / TOTAL_BASIS_POINTS;
-        let platform_bps = (proposal.platform_tally.approval_bps() * self.platform_pillar_weight_bps)
+        let stake_bps = (proposal.staking_tally.approval_bps() * self.stake_pillar_weight_bps)
+            / TOTAL_BASIS_POINTS;
+        let platform_bps = (proposal.platform_tally.approval_bps()
+            * self.platform_pillar_weight_bps)
             / TOTAL_BASIS_POINTS;
         let community_bps = (proposal.community_tally.approval_bps()
             * self.community_pillar_weight_bps)
@@ -552,7 +573,10 @@ impl DaoGovernanceEngine {
     }
 
     /// Marks a `Succeeded` proposal as `Executed`.
-    pub fn mark_executed(&mut self, proposal_id: &str) -> Result<ProposalState, SolanaProgramError> {
+    pub fn mark_executed(
+        &mut self,
+        proposal_id: &str,
+    ) -> Result<ProposalState, SolanaProgramError> {
         let proposal = self
             .proposals
             .get_mut(proposal_id)
@@ -793,8 +817,12 @@ impl NautpakEnvelope {
         let asset_id_len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
         pos += 4;
 
-        let asset_end = pos.checked_add(asset_id_len).ok_or(SolanaProgramError::InvalidNautpakHeader)?;
-        let len_end = asset_end.checked_add(8).ok_or(SolanaProgramError::InvalidNautpakHeader)?;
+        let asset_end = pos
+            .checked_add(asset_id_len)
+            .ok_or(SolanaProgramError::InvalidNautpakHeader)?;
+        let len_end = asset_end
+            .checked_add(8)
+            .ok_or(SolanaProgramError::InvalidNautpakHeader)?;
         if bytes.len() < len_end {
             return Err(SolanaProgramError::InvalidNautpakHeader);
         }
@@ -1236,7 +1264,12 @@ mod tests {
         let authorized_did = "did:nexus:pearl-enclave-node-99";
 
         let envelope = vault
-            .seal_asset("coral_reef_splat.nautpak", authorized_did, nonce, raw_splat_asset)
+            .seal_asset(
+                "coral_reef_splat.nautpak",
+                authorized_did,
+                nonce,
+                raw_splat_asset,
+            )
             .unwrap();
         assert_ne!(envelope.ciphertext, raw_splat_asset);
 
@@ -1269,4 +1302,3 @@ mod tests {
         );
     }
 }
-

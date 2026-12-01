@@ -69,7 +69,12 @@ fn test_async_compute_job_escrow_settlement_lifecycle() {
 
     // 4. Verify & settle escrow: 80% to worker (8.0), 15% to treasury (1.5), 5% burned (0.5)
     let (worker_tx, treasury_tx, burned) = ledger
-        .settle_async_compute_escrow(escrow_vault.id, worker_account, guild_treasury_account, 1730000001)
+        .settle_async_compute_escrow(
+            escrow_vault.id,
+            worker_account,
+            guild_treasury_account,
+            1730000001,
+        )
         .expect("Escrow release must succeed");
 
     assert_eq!(worker_tx.amount, 8.0);
