@@ -128,7 +128,9 @@ pub fn project_wire_context(
     // Collect protected tail messages first (from latest backwards)
     let mut tail_messages = Vec::new();
     for msg in history[protected_start_idx..].iter().rev() {
-        let msg_tokens = msg.token_estimate.unwrap_or_else(|| estimate_text_tokens(&msg.content) + MESSAGE_OVERHEAD_TOKENS);
+        let msg_tokens = msg
+            .token_estimate
+            .unwrap_or_else(|| estimate_text_tokens(&msg.content) + MESSAGE_OVERHEAD_TOKENS);
         if current_tokens + msg_tokens <= remaining_budget {
             current_tokens += msg_tokens;
             tail_messages.push(msg.clone());
@@ -141,7 +143,9 @@ pub fn project_wire_context(
     // Now attempt to backfill older history before the protected tail if space permits
     let mut older_messages = Vec::new();
     for msg in history[..protected_start_idx].iter().rev() {
-        let msg_tokens = msg.token_estimate.unwrap_or_else(|| estimate_text_tokens(&msg.content) + MESSAGE_OVERHEAD_TOKENS);
+        let msg_tokens = msg
+            .token_estimate
+            .unwrap_or_else(|| estimate_text_tokens(&msg.content) + MESSAGE_OVERHEAD_TOKENS);
         if current_tokens + msg_tokens <= remaining_budget {
             current_tokens += msg_tokens;
             older_messages.push(msg.clone());
@@ -155,7 +159,11 @@ pub fn project_wire_context(
     projected.extend(older_messages);
     projected.extend(tail_messages);
 
-    (system_prompt.to_string(), projected, system_tokens + current_tokens)
+    (
+        system_prompt.to_string(),
+        projected,
+        system_tokens + current_tokens,
+    )
 }
 
 /// Computes message index breakpoints for Anthropic-style prompt cache placement.
@@ -216,7 +224,10 @@ mod tests {
         for i in 0..50 {
             history.push(ChatMessage::new(
                 MessageRole::User,
-                format!("Turn {}: Tell me about coordinate telemetry on sector ALPHA.", i),
+                format!(
+                    "Turn {}: Tell me about coordinate telemetry on sector ALPHA.",
+                    i
+                ),
             ));
             history.push(ChatMessage::new(
                 MessageRole::Assistant,
@@ -229,7 +240,10 @@ mod tests {
         assert!(total_tokens <= limits.available_input_budget());
         // Verify protected tail was included
         assert!(!wire_history.is_empty());
-        assert_eq!(wire_history.last().unwrap().content, history.last().unwrap().content);
+        assert_eq!(
+            wire_history.last().unwrap().content,
+            history.last().unwrap().content
+        );
     }
 
     #[test]

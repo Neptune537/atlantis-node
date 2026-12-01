@@ -4,10 +4,10 @@
 //! and HTLC Escrow with Groth16 ZK-SNARK geofence settlements on Coral-V2.
 
 pub mod htlc_geofence;
-pub mod transport;
 pub mod oracle_verification;
 pub mod temporal_anchor;
 pub mod temporal_trust;
+pub mod transport;
 
 pub use htlc_geofence::{
     GeofencePublicInputs, Groth16Proof, HtlcGeofenceEngine, HtlcSettlementError, HtlcZkEscrow,
@@ -97,7 +97,7 @@ mod tests {
         let claimer_commitment: [u8; 32] = commit_hasher.finalize().into();
 
         let geofence = GeofencePublicInputs {
-            target_lat_scaled: 377749290,  // San Francisco 37.774929
+            target_lat_scaled: 377749290,   // San Francisco 37.774929
             target_lon_scaled: -1224194160, // -122.419416
             max_distance_sq_meters: 2500.0, // 50m radius
             claimer_commitment_hash: claimer_commitment,

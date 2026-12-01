@@ -1,5 +1,5 @@
-use home_node::car_sentry::{PdmHardwareInterface, VehicleSentryPacket};
 use atlantis_protocol::PearlEnclaveIdentity;
+use home_node::car_sentry::{PdmHardwareInterface, VehicleSentryPacket};
 use std::time::Duration;
 use tracing::{info, warn, Level};
 use tracing_subscriber::FmtSubscriber;
@@ -9,8 +9,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let subscriber = FmtSubscriber::builder()
         .with_max_level(Level::INFO)
         .finish();
-    tracing::subscriber::set_global_default(subscriber)
-        .expect("setting default subscriber failed");
+    tracing::subscriber::set_global_default(subscriber).expect("setting default subscriber failed");
 
     let vehicle_id = std::env::var("VEHICLE_ID").unwrap_or_else(|_| "kuroshio-unit-01".to_string());
     info!("Starting Atlantis Car Sentry Daemon for {}", vehicle_id);
@@ -33,7 +32,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         if let Some(alarm) = trigger {
             warn!("ALARM TRIGGERED: {:?}", alarm);
-            
+
             // Build and cryptographically sign sentry packet
             let packet = VehicleSentryPacket::create_signed(
                 &identity,

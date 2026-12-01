@@ -197,13 +197,7 @@ impl DigitalDoorPass {
     ) -> Result<Self, AtlantisProtocolError> {
         let msg = format!(
             "DOOR_PASS:{}:{}:{}:{}:{:?}:{}:{}",
-            pass_id,
-            event_id,
-            club_id,
-            attendee_did,
-            tier,
-            valid_from_s,
-            valid_until_s
+            pass_id, event_id, club_id, attendee_did, tier, valid_from_s, valid_until_s
         );
         let sig = issuer.signing_key().sign(msg.as_bytes());
 
@@ -380,7 +374,6 @@ impl ExtensionGrant {
             .map_err(|e| AtlantisProtocolError::CryptoError(e.to_string()))
     }
 }
-
 
 // ============================================================================
 // TESTS FOR SOCIAL CLUB & MINI-APP EXTENSIONS
