@@ -4,9 +4,9 @@
 //! custom microservices, radio stations, storefronts, and daemons locally,
 //! and submit them for Core Team audit and graduation to the authoritative global Nautilus network.
 
+use crate::lumeria_sdk::AppCapability;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use crate::lumeria_sdk::AppCapability;
 
 /// Specific type of network feature a team can develop and request graduation for.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -102,8 +102,14 @@ impl FeatureGraduationProposal {
     }
 
     /// Submits the draft proposal for official Core Team review.
-    pub fn submit_for_review(&mut self, submitter_sig: impl Into<String>, timestamp_unix: u64) -> Result<(), String> {
-        if self.status != FeatureGraduationStatus::DraftLocal && self.status != FeatureGraduationStatus::Rejected {
+    pub fn submit_for_review(
+        &mut self,
+        submitter_sig: impl Into<String>,
+        timestamp_unix: u64,
+    ) -> Result<(), String> {
+        if self.status != FeatureGraduationStatus::DraftLocal
+            && self.status != FeatureGraduationStatus::Rejected
+        {
             return Err("Proposal is already submitted or graduated".into());
         }
         self.submitter_signature = submitter_sig.into();
@@ -117,22 +123,32 @@ impl FeatureGraduationProposal {
         // Invariant 1: Valid WGS84 Geodesy
         let [lat, lon, alt] = self.anchor_wgs84;
         if lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0 {
-            return Err("Invalid WGS84 geodesy coordinates: latitude [-90, 90], longitude [-180, 180]".into());
+            return Err(
+                "Invalid WGS84 geodesy coordinates: latitude [-90, 90], longitude [-180, 180]"
+                    .into(),
+            );
         }
         if alt < -11000.0 || alt > 100000.0 {
             return Err("Altitude exceeds planetary operational bounds (-11km Mariana Trench to 100km Karman Line)".into());
         }
 
         // Invariant 2: Capability Permission Guard
-        if self.requested_capabilities.contains(&AppCapability::StoreInitiateCheckout) {
+        if self
+            .requested_capabilities
+            .contains(&AppCapability::StoreInitiateCheckout)
+        {
             match &self.feature {
-                NetworkFeatureKind::PublicStorefront { catalog_root_hash, .. } => {
+                NetworkFeatureKind::PublicStorefront {
+                    catalog_root_hash, ..
+                } => {
                     if catalog_root_hash.is_empty() {
                         return Err("Storefront requesting checkout capability must provide a valid catalog_root_hash".into());
                     }
                 }
                 _ => {
-                    return Err("Only PublicStorefront features can request StoreInitiateCheckout".into());
+                    return Err(
+                        "Only PublicStorefront features can request StoreInitiateCheckout".into(),
+                    );
                 }
             }
         }
@@ -161,7 +177,9 @@ impl FeatureGraduationProposal {
         // Must strictly pass invariant audit
         self.audit_invariants()?;
 
-        if !core_authority_did.contains("ursula-node-manager") && !core_authority_did.contains("core-authority") {
+        if !core_authority_did.contains("ursula-node-manager")
+            && !core_authority_did.contains("core-authority")
+        {
             return Err("Only authorized Core Team DIDs may approve graduation".into());
         }
 
@@ -186,9 +204,16 @@ impl GlobalFeatureRegistry {
     }
 
     /// Inserts an approved proposal if it holds valid core approval.
-    pub fn register_graduated(&mut self, proposal: FeatureGraduationProposal) -> Result<(), String> {
-        if proposal.status != FeatureGraduationStatus::GraduatedGlobal || proposal.core_approval_signature.is_none() {
-            return Err("Proposal must be GraduatedGlobal with valid core signature to register".into());
+    pub fn register_graduated(
+        &mut self,
+        proposal: FeatureGraduationProposal,
+    ) -> Result<(), String> {
+        if proposal.status != FeatureGraduationStatus::GraduatedGlobal
+            || proposal.core_approval_signature.is_none()
+        {
+            return Err(
+                "Proposal must be GraduatedGlobal with valid core signature to register".into(),
+            );
         }
         self.graduated_features.push(proposal);
         Ok(())
@@ -248,7 +273,9 @@ mod tests {
         assert_eq!(proposal.status, FeatureGraduationStatus::DraftLocal);
 
         // Submit for review
-        proposal.submit_for_review("sig_team_nebula_01", 1729860100).expect("submit");
+        proposal
+            .submit_for_review("sig_team_nebula_01", 1729860100)
+            .expect("submit");
         assert_eq!(proposal.status, FeatureGraduationStatus::PendingCoreReview);
 
         // Reject unauthorized approval

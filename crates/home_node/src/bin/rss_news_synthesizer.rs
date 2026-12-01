@@ -2,9 +2,9 @@
 //! Fetches public RSS news headlines (AP / NPR / Reuters), formats breaking news dispatches,
 //! and forwards telemetry to Siren Radio Frequency (:8082) and Nautilus Earth Digital Twin.
 
+use serde::{Deserialize, Serialize};
 use std::error::Error;
 use std::time::{SystemTime, UNIX_EPOCH};
-use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewsHeadlineItem {
@@ -32,7 +32,7 @@ fn parse_simple_rss(xml: &str, source_name: &str, sector: &str) -> Vec<NewsHeadl
         let title = extract_tag(part, "title").unwrap_or_else(|| "Global Dispatch Update".into());
         let desc = extract_tag(part, "description").unwrap_or_default();
         let pub_date = extract_tag(part, "pubDate").unwrap_or_else(|| "Live".into());
-        
+
         // Clean CDATA and HTML
         let clean_title = clean_text(&title);
         let clean_desc = clean_text(&desc);
@@ -72,7 +72,11 @@ fn clean_text(s: &str) -> String {
             break;
         }
     }
-    out.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").trim().to_string()
+    out.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .trim()
+        .to_string()
 }
 
 #[tokio::main]
@@ -111,7 +115,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let bulletin = SirenRadioNewsBulletin {
         station: "siren:frequency:global_stage".into(),
         broadcaster_daughter: "Asterope".into(), // Tactical Deep House & Frontline Reports
-        frequency_hz: 639.0, // 639 Hz Harmonic
+        frequency_hz: 639.0,                     // 639 Hz Harmonic
         timestamp_epoch_s: now,
         bulletins: curated_dispatches,
     };
@@ -124,14 +128,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let data_dir = std::env::var("KUROSHIO_DATA_DIR")
         .or_else(|_| std::env::var("ATLANTIS_DATA_DIR"))
         .unwrap_or_else(|_| "/home/zero/projects/Kuroshio Gyre/data".into());
-    let news_path = std::env::var("KUROSHIO_SIREN_NEWS_FEED_PATH").unwrap_or_else(|_| {
-        format!("{}/siren_news_feed.json", data_dir.trim_end_matches('/'))
-    });
+    let news_path = std::env::var("KUROSHIO_SIREN_NEWS_FEED_PATH")
+        .unwrap_or_else(|_| format!("{}/siren_news_feed.json", data_dir.trim_end_matches('/')));
     if let Some(parent) = std::path::Path::new(&news_path).parent() {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(&news_path, &bulletin_json)?;
-    println!("\n[✓] Bulletin staged at `{}` for 24/7 Siren Radio broadcast.", news_path);
+    println!(
+        "\n[✓] Bulletin staged at `{}` for 24/7 Siren Radio broadcast.",
+        news_path
+    );
 
     Ok(())
 }

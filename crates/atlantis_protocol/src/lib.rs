@@ -32,6 +32,9 @@ pub use egress_guard::*;
 pub mod sandbox_protocol;
 pub use sandbox_protocol::*;
 
+pub mod code_audit_gate;
+pub mod commit_verifier;
+pub mod fips_airgap_compliance;
 pub mod graduation_governance;
 pub use graduation_governance::*;
 
@@ -115,8 +118,16 @@ pub struct BioluminescenceTelemetry {
 
 impl BioluminescenceTelemetry {
     /// Calculates the deterministic Proof-of-Health score [0.0 - 100.0] and classifies the node.
-    pub fn evaluate_tier(vram_free_mb: u32, rtt_ping_ms: u32, temp_celsius: f32) -> (f32, GyreNodeTier) {
-        let thermal_penalty = if temp_celsius > 80.0 { (temp_celsius - 80.0) * 1.5 } else { 0.0 };
+    pub fn evaluate_tier(
+        vram_free_mb: u32,
+        rtt_ping_ms: u32,
+        temp_celsius: f32,
+    ) -> (f32, GyreNodeTier) {
+        let thermal_penalty = if temp_celsius > 80.0 {
+            (temp_celsius - 80.0) * 1.5
+        } else {
+            0.0
+        };
         let vram_factor = (vram_free_mb as f32 / 16384.0).min(1.0) * 50.0;
         let latency_factor = ((100.0 - rtt_ping_ms.min(100) as f32) / 100.0) * 50.0;
         let score = (vram_factor + latency_factor - thermal_penalty).clamp(0.0, 100.0);
@@ -457,9 +468,9 @@ impl PearlEnclaveIdentity {
             return Err(AtlantisProtocolError::InvalidDidFormat(did.to_string()));
         }
         let raw_bytes = hex_to_bytes(hex_part)?;
-        let key_bytes: [u8; 32] = raw_bytes.try_into().map_err(|_| {
-            AtlantisProtocolError::InvalidDidFormat(did.to_string())
-        })?;
+        let key_bytes: [u8; 32] = raw_bytes
+            .try_into()
+            .map_err(|_| AtlantisProtocolError::InvalidDidFormat(did.to_string()))?;
         VerifyingKey::from_bytes(&key_bytes)
             .map_err(|e| AtlantisProtocolError::CryptoError(e.to_string()))
     }
@@ -500,7 +511,8 @@ impl PearlEnclaveIdentity {
     ) -> Result<KuroshioEventEnvelope, AtlantisProtocolError> {
         let id = Uuid::new_v4();
         let club_node_id = club_node_id.into();
-        let digest = Self::compute_envelope_digest(&id, &self.did, &club_node_id, timestamp, &event)?;
+        let digest =
+            Self::compute_envelope_digest(&id, &self.did, &club_node_id, timestamp, &event)?;
         let signature: Signature = self.signing_key.sign(&digest);
         Ok(KuroshioEventEnvelope {
             id,
@@ -571,8 +583,7 @@ impl ZkGeoProximityProof {
         let dlat = lat2 - lat1;
         let dlon = lon2 - lon1;
 
-        let a = (dlat / 2.0).sin().powi(2)
-            + lat1.cos() * lat2.cos() * (dlon / 2.0).sin().powi(2);
+        let a = (dlat / 2.0).sin().powi(2) + lat1.cos() * lat2.cos() * (dlon / 2.0).sin().powi(2);
         let c = 2.0 * a.sqrt().atan2((1.0 - a).max(0.0).sqrt());
         Self::EARTH_RADIUS_METERS * c
     }
@@ -624,7 +635,8 @@ impl ZkGeoProximityProof {
         proof_bytes.extend_from_slice(&range_seal);
 
         // Compute outer commitment hash over (zone_id, geofence_radius_meters, proof_bytes)
-        let commitment_hash = Self::compute_commitment(&zone_id, geofence_radius_meters, &proof_bytes);
+        let commitment_hash =
+            Self::compute_commitment(&zone_id, geofence_radius_meters, &proof_bytes);
 
         Ok(Self {
             commitment_hash,
@@ -657,8 +669,11 @@ impl ZkGeoProximityProof {
         if self.geofence_radius_meters <= 0.0 || self.proof_bytes.len() != 64 {
             return false;
         }
-        let expected_commitment =
-            Self::compute_commitment(&self.zone_id, self.geofence_radius_meters, &self.proof_bytes);
+        let expected_commitment = Self::compute_commitment(
+            &self.zone_id,
+            self.geofence_radius_meters,
+            &self.proof_bytes,
+        );
         if self.commitment_hash != expected_commitment {
             return false;
         }
@@ -850,7 +865,8 @@ impl PohCanaryChallenge {
         if response.result_digest_hex != expected_digest {
             return false;
         }
-        let verifying_key = match PearlEnclaveIdentity::verifying_key_from_did(&response.worker_did) {
+        let verifying_key = match PearlEnclaveIdentity::verifying_key_from_did(&response.worker_did)
+        {
             Ok(vk) => vk,
             Err(_) => return false,
         };
@@ -1207,13 +1223,14 @@ impl LocationDisclosurePolicy {
                 sector_id: *sector_id,
                 publisher_did: publisher_did.to_string(),
             },
-            Self::ActiveJobCorridor { fuzzy_radius_m, job_id } => {
-                PublicLocationDisclosure::ActiveCorridor {
-                    center_ecef: [private.ecef_x_m, private.ecef_y_m, private.ecef_z_m],
-                    fuzzy_radius_m: *fuzzy_radius_m,
-                    job_id: job_id.clone(),
-                }
-            }
+            Self::ActiveJobCorridor {
+                fuzzy_radius_m,
+                job_id,
+            } => PublicLocationDisclosure::ActiveCorridor {
+                center_ecef: [private.ecef_x_m, private.ecef_y_m, private.ecef_z_m],
+                fuzzy_radius_m: *fuzzy_radius_m,
+                job_id: job_id.clone(),
+            },
             Self::ZeroKnowledgeGeofence { zone_hash } => {
                 PublicLocationDisclosure::ZeroKnowledgeProof {
                     zone_hash: *zone_hash,
@@ -1306,5 +1323,3 @@ impl ClubGraduationCertificate {
             .map_err(|e| AtlantisProtocolError::CryptoError(e.to_string()))
     }
 }
-
-

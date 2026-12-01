@@ -91,7 +91,10 @@ fn default_attestation_path() -> String {
         })
 }
 
-pub fn build_audit_snapshot(node: &ClubHomeNode, vault: &NetworkKeyVault) -> SbirAuditInputSnapshot {
+pub fn build_audit_snapshot(
+    node: &ClubHomeNode,
+    vault: &NetworkKeyVault,
+) -> SbirAuditInputSnapshot {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -118,7 +121,8 @@ pub fn build_audit_snapshot(node: &ClubHomeNode, vault: &NetworkKeyVault) -> Sbi
         if let Ok(raw) = std::fs::read_to_string(&att_path) {
             if let Ok(v) = serde_json::from_str::<Value>(&raw) {
                 nist_attestation_present = true;
-                nist_goose_airgap_passed = v["goose_airgap_audit_passed"].as_bool().unwrap_or(false);
+                nist_goose_airgap_passed =
+                    v["goose_airgap_audit_passed"].as_bool().unwrap_or(false);
                 nist_subnet_policy = v["subnet_isolation_policy"]
                     .as_str()
                     .unwrap_or("unverified")
@@ -128,22 +132,26 @@ pub fn build_audit_snapshot(node: &ClubHomeNode, vault: &NetworkKeyVault) -> Sbi
         }
     }
 
-    let subnet_isolated = nist_subnet_policy.contains("127.0.0.1")
-        && nist_subnet_policy.contains("10.0.0.0/24");
+    let subnet_isolated =
+        nist_subnet_policy.contains("127.0.0.1") && nist_subnet_policy.contains("10.0.0.0/24");
 
     let deterministic_controls = vec![
         ComplianceControlCheck {
             control_id: "NIST-800-171-3.13.16".to_string(),
             framework: "NIST SP 800-171 Rev2".to_string(),
             title: "Protect Confidentiality of CUI & Credentials at Rest".to_string(),
-            status: if vault_summary.encrypted_at_rest && vault_summary.cipher == "ChaCha20-Poly1305" {
+            status: if vault_summary.encrypted_at_rest
+                && vault_summary.cipher == "ChaCha20-Poly1305"
+            {
                 "PASS".to_string()
             } else {
                 "FAIL".to_string()
             },
             evidence: format!(
                 "NetworkKeyVault encrypted={} cipher={} stored_keys={}",
-                vault_summary.encrypted_at_rest, vault_summary.cipher, vault_summary.stored_key_count
+                vault_summary.encrypted_at_rest,
+                vault_summary.cipher,
+                vault_summary.stored_key_count
             ),
         },
         ComplianceControlCheck {
@@ -180,7 +188,8 @@ pub fn build_audit_snapshot(node: &ClubHomeNode, vault: &NetworkKeyVault) -> Sbi
             control_id: "CMMC-L2-SI.L2-3.14.1".to_string(),
             framework: "CMMC Level 2".to_string(),
             title: "Flaw Remediation & Zero-GC Goose Air-Gap Binary Integrity".to_string(),
-            status: if nist_attestation_present && nist_goose_airgap_passed && nist_binary_count > 0 {
+            status: if nist_attestation_present && nist_goose_airgap_passed && nist_binary_count > 0
+            {
                 "PASS".to_string()
             } else {
                 "WARN".to_string()
@@ -256,7 +265,10 @@ pub fn build_deterministic_report(snapshot: &SbirAuditInputSnapshot) -> SbirComp
                 findings.push(format!("[{}] {}: {}", c.control_id, c.title, c.evidence));
             }
             _ => {
-                findings.push(format!("[FAIL:{}] {}: {}", c.control_id, c.title, c.evidence));
+                findings.push(format!(
+                    "[FAIL:{}] {}: {}",
+                    c.control_id, c.title, c.evidence
+                ));
             }
         }
     }
@@ -295,7 +307,10 @@ pub fn build_deterministic_report(snapshot: &SbirAuditInputSnapshot) -> SbirComp
     }
 
     if findings.is_empty() {
-        findings.push("All deterministic NIST SP 800-171, CMMC Level 2, and Atlantis protocol checks passed.".to_string());
+        findings.push(
+            "All deterministic NIST SP 800-171, CMMC Level 2, and Atlantis protocol checks passed."
+                .to_string(),
+        );
     }
 
     SbirComplianceAuditReport {
@@ -321,8 +336,11 @@ pub fn build_deterministic_report(snapshot: &SbirAuditInputSnapshot) -> SbirComp
 }
 
 /// Parses a Gemini Interactions API v1 JSON response (`steps` array) into the structured `AiAuditPayload`.
-pub fn parse_gemini_interactions_audit_json(raw_response: &str) -> Result<SbirComplianceAuditReportSeed, String> {
-    let v: Value = serde_json::from_str(raw_response).map_err(|e| format!("Invalid JSON: {}", e))?;
+pub fn parse_gemini_interactions_audit_json(
+    raw_response: &str,
+) -> Result<SbirComplianceAuditReportSeed, String> {
+    let v: Value =
+        serde_json::from_str(raw_response).map_err(|e| format!("Invalid JSON: {}", e))?;
     let mut text_parts = Vec::new();
     if let Some(steps) = v["steps"].as_array() {
         for step in steps {
@@ -346,8 +364,8 @@ pub fn parse_gemini_interactions_audit_json(raw_response: &str) -> Result<SbirCo
         .trim_start_matches("```")
         .trim_end_matches("```")
         .trim();
-    let parsed: AiAuditPayload =
-        serde_json::from_str(cleaned).map_err(|e| format!("Failed parsing AI audit JSON: {}", e))?;
+    let parsed: AiAuditPayload = serde_json::from_str(cleaned)
+        .map_err(|e| format!("Failed parsing AI audit JSON: {}", e))?;
 
     Ok(SbirComplianceAuditReportSeed {
         overall_score: parsed.overall_score.min(100),
@@ -410,7 +428,12 @@ async fn post_json_curl(
     }
     let raw = String::from_utf8_lossy(&output.stdout);
     let mut parts = raw.rsplitn(2, '\n');
-    let code = parts.next().unwrap_or("0").trim().parse::<u16>().unwrap_or(0);
+    let code = parts
+        .next()
+        .unwrap_or("0")
+        .trim()
+        .parse::<u16>()
+        .unwrap_or(0);
     let resp_body = parts.next().unwrap_or("").to_string();
     Ok((code, resp_body))
 }
@@ -466,7 +489,10 @@ async fn run_sbir_audit_inner(
         Return ONLY valid JSON matching the requested schema.";
 
     // 1. Try Gemini Interactions API v1 unless an OpenAI model was explicitly requested
-    if !requested_model.starts_with("gpt-") && !requested_model.starts_with("o1") && !requested_model.starts_with("o3") {
+    if !requested_model.starts_with("gpt-")
+        && !requested_model.starts_with("o1")
+        && !requested_model.starts_with("o3")
+    {
         if let Some(gemini_key) = resolve_api_key("GEMINI_API_KEY", vault) {
             let model = normalize_gemini_model(&requested_model);
             let body = json!({

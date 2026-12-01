@@ -64,10 +64,14 @@ impl AppManifest {
 
     /// Verifies that no high-risk capabilities are requested without proper security tier.
     pub fn validate_permissions(&self) -> Result<(), String> {
-        if self.capabilities.contains(&AppCapability::StoreInitiateCheckout)
+        if self
+            .capabilities
+            .contains(&AppCapability::StoreInitiateCheckout)
             && self.security_tier == AppSecurityTier::SandboxedGuest
         {
-            return Err("Capability StoreInitiateCheckout requires ClubVerified or higher tier".into());
+            return Err(
+                "Capability StoreInitiateCheckout requires ClubVerified or higher tier".into(),
+            );
         }
         Ok(())
     }
@@ -96,11 +100,17 @@ pub enum LumeriaInputEvent {
     /// 3D Viewport pointer click or tap at normalized coordinates [x, y].
     PointerDown { x: f32, y: f32 },
     /// VR Controller or 6-DoF raycast interaction.
-    RaycastHit { hit_point: [f32; 3], normal: [f32; 3] },
+    RaycastHit {
+        hit_point: [f32; 3],
+        normal: [f32; 3],
+    },
     /// Spatial proximity trigger (e.g. avatar walked within 2.0m of storefront totem).
     ProximityTrigger { distance_m: f32, entity_id: String },
     /// Custom message frame received over authorized P2P channel.
-    P2pMessage { sender_did: String, payload: Vec<u8> },
+    P2pMessage {
+        sender_did: String,
+        payload: Vec<u8>,
+    },
 }
 
 /// Output render and execution commands emitted by the sandboxed LumeriaApp.

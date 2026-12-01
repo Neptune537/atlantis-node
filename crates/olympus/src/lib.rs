@@ -92,7 +92,10 @@ impl Default for OlympusApexAuthority {
 impl OlympusApexAuthority {
     /// Initialize a new Olympus Apex Authority instance.
     pub fn new() -> Self {
-        let identity = PearlEnclaveIdentity::from_secure_env("OLYMPUS_ROOT_PRIVATE_KEY", "kuroshio:olympus:root");
+        let identity = PearlEnclaveIdentity::from_secure_env(
+            "OLYMPUS_ROOT_PRIVATE_KEY",
+            "kuroshio:olympus:root",
+        );
         Self {
             identity,
             clock: MasterEpochClock::new(),
@@ -123,10 +126,7 @@ impl OlympusApexAuthority {
         let block_hash = bytes_to_hex(&hasher.finalize());
 
         // Sign with Cryo-HSM root key
-        let signature = self
-            .identity
-            .signing_key()
-            .sign(block_hash.as_bytes());
+        let signature = self.identity.signing_key().sign(block_hash.as_bytes());
 
         // Update last hash
         *self.last_block_hash.lock().unwrap() = block_hash;
@@ -141,7 +141,10 @@ impl OlympusApexAuthority {
     }
 
     /// Verify an incoming Oyashio Cold Return block against Olympus's root identity.
-    pub fn verify_cold_return_block(&self, block: &OyashioColdReturnBlock) -> Result<bool, AtlantisProtocolError> {
+    pub fn verify_cold_return_block(
+        &self,
+        block: &OyashioColdReturnBlock,
+    ) -> Result<bool, AtlantisProtocolError> {
         let mut hasher = Sha256::new();
         hasher.update(block.previous_block_hash.as_bytes());
         hasher.update(block.state_merkle_root.as_bytes());
@@ -152,11 +155,9 @@ impl OlympusApexAuthority {
         }
         let block_hash = bytes_to_hex(&hasher.finalize());
 
-        let sig_bytes: [u8; 64] = block
-            .apex_signature
-            .as_slice()
-            .try_into()
-            .map_err(|_| AtlantisProtocolError::CryptoError("Invalid signature length".to_string()))?;
+        let sig_bytes: [u8; 64] = block.apex_signature.as_slice().try_into().map_err(|_| {
+            AtlantisProtocolError::CryptoError("Invalid signature length".to_string())
+        })?;
         let signature = ed25519_dalek::Signature::from_bytes(&sig_bytes);
 
         self.identity
@@ -189,7 +190,8 @@ mod tests {
         let olympus = OlympusApexAuthority::new();
         let state_root = "0xdeadbeefcafebabe0123456789abcdef";
         let validators = vec![
-            "did:atlantis:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff".to_string(),
+            "did:atlantis:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+                .to_string(),
         ];
 
         let block = olympus
