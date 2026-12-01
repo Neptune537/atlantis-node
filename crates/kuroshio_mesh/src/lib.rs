@@ -4,13 +4,10 @@
 //! and HTLC Escrow with Groth16 ZK-SNARK geofence settlements on Coral-V2.
 
 pub mod htlc_geofence;
-pub mod oracle_verification;
-pub mod oracle_verification;
-pub mod temporal_anchor;
-pub mod temporal_anchor;
-pub mod temporal_trust;
-pub mod temporal_trust;
 pub mod transport;
+pub mod oracle_verification;
+pub mod temporal_anchor;
+pub mod temporal_trust;
 
 pub use htlc_geofence::{
     GeofencePublicInputs, Groth16Proof, HtlcGeofenceEngine, HtlcSettlementError, HtlcZkEscrow,

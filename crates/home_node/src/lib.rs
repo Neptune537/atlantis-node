@@ -3,8 +3,8 @@
 //! Acts as the local validator, Sonar WebSocket/WebTransport relay, Coral Escrow
 //! gatekeeper, and Local AI Gate host for a Club or Solo Operator.
 
-pub mod fortress_theater_service;
 pub mod lemuria_bridge;
+pub mod fortress_theater_service;
 pub use fortress_theater_service::*;
 pub mod charter_plugin;
 pub use charter_plugin::*;
@@ -16,25 +16,19 @@ pub use fusion::*;
 pub mod service_gate;
 pub use service_gate::*;
 
-pub mod car_sentry;
-pub use car_sentry::*;
-
 pub mod app_baseline_merge;
-pub mod floor_one;
-pub mod kuroshio_server;
-pub mod sessions;
 pub use app_baseline_merge::*;
 pub mod car_sentry;
 pub use car_sentry::*;
+pub mod sessions;
 pub mod floor_one;
 pub mod kuroshio_server;
-pub mod sessions;
 pub mod studio_room_service;
 pub use studio_room_service::*;
-pub mod founding_guild;
-pub mod maps_gateway;
 pub mod network_vault;
 pub mod sbir_audit_agent;
+pub mod maps_gateway;
+pub mod founding_guild;
 
 use ai_gate::LocalAiGate;
 use atlantis_protocol::{AtlantisAsset, JobCategory, KuroshioEventEnvelope, KuroshioEventPayload};
