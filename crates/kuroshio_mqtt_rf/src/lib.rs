@@ -5,11 +5,11 @@
 //! and dispatches validated payloads to the RF Antenna transceiver subsystem
 //! (SPI /dev/spidev0.0 or 915MHz LoRa carrier frame).
 
+use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc};
-use serde::{Deserialize, Serialize};
 
 pub const MQTT_PACKET_CONNECT: u8 = 1;
 pub const MQTT_PACKET_CONNACK: u8 = 2;
@@ -47,12 +47,17 @@ pub fn encode_remaining_length(mut length: usize) -> Vec<u8> {
 }
 
 /// Decode standard MQTT Variable Length Integer from reader
-pub async fn decode_remaining_length<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<usize, String> {
+pub async fn decode_remaining_length<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+) -> Result<usize, String> {
     let mut multiplier = 1usize;
     let mut value = 0usize;
     loop {
         let mut byte = [0u8; 1];
-        reader.read_exact(&mut byte).await.map_err(|e| e.to_string())?;
+        reader
+            .read_exact(&mut byte)
+            .await
+            .map_err(|e| e.to_string())?;
         let digit = byte[0];
         value += ((digit & 0x7F) as usize) * multiplier;
         multiplier *= 128;
@@ -128,7 +133,10 @@ impl MqttBroker {
         (Self { tx }, rx)
     }
 
-    pub async fn run_server(&self, bind_addr: SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
+    pub async fn run_server(
+        &self,
+        bind_addr: SocketAddr,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let listener = TcpListener::bind(bind_addr).await?;
         println!("[✓] Kuroshio Pure-Rust MQTT Broker online on {}", bind_addr);
 
@@ -292,7 +300,10 @@ impl RfAntennaTransceiver {
             println!("📡 [RF HARDWARE TRANSMIT] SPI device `{}` active. Modulating {} bytes on {:.1} MHz...",
                 self.spi_device, payload.len(), self.center_frequency_mhz);
             // Real SPI transmission
-            match std::fs::OpenOptions::new().write(true).open(&self.spi_device) {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .open(&self.spi_device)
+            {
                 Ok(mut file) => {
                     use std::io::Write;
                     let _ = file.write_all(payload);

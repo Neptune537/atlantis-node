@@ -40,11 +40,8 @@ fn test_closed_thermodynamic_gyre_loop() {
     let triton_vram_mb = 24000;
     let triton_rtt_ms = 18;
     let triton_temp_c = 64.0;
-    let (poh_score, tier) = BioluminescenceTelemetry::evaluate_tier(
-        triton_vram_mb,
-        triton_rtt_ms,
-        triton_temp_c,
-    );
+    let (poh_score, tier) =
+        BioluminescenceTelemetry::evaluate_tier(triton_vram_mb, triton_rtt_ms, triton_temp_c);
     assert_eq!(tier, GyreNodeTier::AbyssalAnchor);
     assert!(poh_score >= 80.0);
 
@@ -72,7 +69,13 @@ fn test_closed_thermodynamic_gyre_loop() {
     };
     let slashed = slashing_engine.process_slashing(&fraud_evidence).unwrap();
     assert_eq!(slashed, 25_000);
-    assert_eq!(slashing_engine.get_node("did:atlantis:worker_cheater").unwrap().staked_cyan, 25_000);
+    assert_eq!(
+        slashing_engine
+            .get_node("did:atlantis:worker_cheater")
+            .unwrap()
+            .staked_cyan,
+        25_000
+    );
 
     // ------------------------------------------------------------------------
     // STAGE 4: OLYMPUS (Sub-Polar Apex Authority & Master Clock)

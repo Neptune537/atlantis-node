@@ -223,7 +223,12 @@ impl ParsedDemTileId {
         let span = 2.0 / count;
         let u_min = -1.0 + (self.quad_x as f64) * span;
         let v_min = -1.0 + (self.quad_y as f64) * span;
-        (u_min, (u_min + span).min(1.0), v_min, (v_min + span).min(1.0))
+        (
+            u_min,
+            (u_min + span).min(1.0),
+            v_min,
+            (v_min + span).min(1.0),
+        )
     }
 }
 
@@ -237,9 +242,18 @@ pub fn cube_uv_to_sphere_dir(face: CubeFace, u: f64, v: f64) -> [f64; 3] {
     let x2 = px * px;
     let y2 = py * py;
     let z2 = pz * pz;
-    let sx = px * (1.0 - y2 * 0.5 - z2 * 0.5 + (y2 * z2) / 3.0).max(0.0).sqrt();
-    let sy = py * (1.0 - z2 * 0.5 - x2 * 0.5 + (z2 * x2) / 3.0).max(0.0).sqrt();
-    let sz = pz * (1.0 - x2 * 0.5 - y2 * 0.5 + (x2 * y2) / 3.0).max(0.0).sqrt();
+    let sx = px
+        * (1.0 - y2 * 0.5 - z2 * 0.5 + (y2 * z2) / 3.0)
+            .max(0.0)
+            .sqrt();
+    let sy = py
+        * (1.0 - z2 * 0.5 - x2 * 0.5 + (z2 * x2) / 3.0)
+            .max(0.0)
+            .sqrt();
+    let sz = pz
+        * (1.0 - x2 * 0.5 - y2 * 0.5 + (x2 * y2) / 3.0)
+            .max(0.0)
+            .sqrt();
     let len = (sx * sx + sy * sy + sz * sz).sqrt();
     if len <= 1e-12 {
         [0.0, 0.0, 0.0]
@@ -563,7 +577,12 @@ impl MapsRenderGateway {
         (base, meta)
     }
 
-    fn read_l1(&self, category: &str, key_file: &str, force_refresh: bool) -> Option<CachedPayload> {
+    fn read_l1(
+        &self,
+        category: &str,
+        key_file: &str,
+        force_refresh: bool,
+    ) -> Option<CachedPayload> {
         if force_refresh {
             return None;
         }
@@ -646,7 +665,11 @@ impl MapsRenderGateway {
         if force_refresh || self.cloudflare_read_base.is_empty() {
             return None;
         }
-        let url = format!("{}/{}", self.cloudflare_read_base, r2_object_key.trim_start_matches('/'));
+        let url = format!(
+            "{}/{}",
+            self.cloudflare_read_base,
+            r2_object_key.trim_start_matches('/')
+        );
         let resp = match self.cf_read_http.get(&url).send().await {
             Ok(r) if r.status().is_success() => r,
             _ => return None,
@@ -702,7 +725,11 @@ impl MapsRenderGateway {
                     return true;
                 }
                 Ok(r) => {
-                    warn!("[MapsGateway] R2 REST upload {} returned HTTP {}", clean_key, r.status());
+                    warn!(
+                        "[MapsGateway] R2 REST upload {} returned HTTP {}",
+                        clean_key,
+                        r.status()
+                    );
                 }
                 Err(e) => {
                     warn!("[MapsGateway] R2 REST upload {} error: {}", clean_key, e);
@@ -774,7 +801,11 @@ impl MapsRenderGateway {
                     return true;
                 }
                 Ok(r) => {
-                    warn!("[MapsGateway] R2 SigV4 upload {} returned HTTP {}", clean_key, r.status());
+                    warn!(
+                        "[MapsGateway] R2 SigV4 upload {} returned HTTP {}",
+                        clean_key,
+                        r.status()
+                    );
                 }
                 Err(e) => {
                     warn!("[MapsGateway] R2 SigV4 upload {} error: {}", clean_key, e);
@@ -810,7 +841,10 @@ impl MapsRenderGateway {
             return Ok(hit);
         }
         let api_key = self.google_maps_key()?;
-        let url = format!("https://tile.googleapis.com/v1/3dtiles/root.json?key={}", api_key);
+        let url = format!(
+            "https://tile.googleapis.com/v1/3dtiles/root.json?key={}",
+            api_key
+        );
         let resp = self
             .http
             .get(&url)
@@ -838,8 +872,9 @@ impl MapsRenderGateway {
                 message: format!("Invalid 3D Tiles root JSON: {}", e),
             })?;
         rewrite_3dtiles_json_uris(&mut json_val);
-        let sanitized = serde_json::to_vec(&json_val)
-            .map_err(|e| GatewayError::Internal(format!("serialize 3D Tiles root failed: {}", e)))?;
+        let sanitized = serde_json::to_vec(&json_val).map_err(|e| {
+            GatewayError::Internal(format!("serialize 3D Tiles root failed: {}", e))
+        })?;
 
         self.l3_origin_fetches.fetch_add(1, Ordering::Relaxed);
         let meta = self.write_l1(
@@ -890,15 +925,15 @@ impl MapsRenderGateway {
         } else {
             format!("{}?key={}", normalized, api_key)
         };
-        let resp = self
-            .http
-            .get(&upstream_url)
-            .send()
-            .await
-            .map_err(|e| GatewayError::Upstream {
-                status: 502,
-                message: format!("3D Tiles child fetch failed: {}", e),
-            })?;
+        let resp =
+            self.http
+                .get(&upstream_url)
+                .send()
+                .await
+                .map_err(|e| GatewayError::Upstream {
+                    status: 502,
+                    message: format!("3D Tiles child fetch failed: {}", e),
+                })?;
         let status = resp.status();
         let content_type = resp
             .headers()
@@ -911,7 +946,10 @@ impl MapsRenderGateway {
             message: format!("3D Tiles child read failed: {}", e),
         })?;
         if !status.is_success() {
-            let msg = String::from_utf8_lossy(&raw_bytes).chars().take(400).collect();
+            let msg = String::from_utf8_lossy(&raw_bytes)
+                .chars()
+                .take(400)
+                .collect();
             return Err(GatewayError::Upstream {
                 status: status.as_u16(),
                 message: msg,
@@ -1037,7 +1075,11 @@ impl MapsRenderGateway {
                 .get("error_message")
                 .and_then(|v| v.as_str())
                 .unwrap_or(api_status);
-            let http_code = if api_status == "REQUEST_DENIED" { 403 } else { 502 };
+            let http_code = if api_status == "REQUEST_DENIED" {
+                403
+            } else {
+                502
+            };
             return Err(GatewayError::Upstream {
                 status: http_code,
                 message: format!("Google Elevation API status={}: {}", api_status, err_msg),
@@ -1150,14 +1192,21 @@ impl MapsRenderGateway {
                 status: 502,
                 message: format!("Invalid Elevation JSON: {}", e),
             })?;
-        let api_status = val.get("status").and_then(|v| v.as_str()).unwrap_or("UNKNOWN");
+        let api_status = val
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("UNKNOWN");
         if api_status != "OK" {
             let msg = val
                 .get("error_message")
                 .and_then(|v| v.as_str())
                 .unwrap_or(api_status);
             return Err(GatewayError::Upstream {
-                status: if api_status == "REQUEST_DENIED" { 403 } else { 502 },
+                status: if api_status == "REQUEST_DENIED" {
+                    403
+                } else {
+                    502
+                },
                 message: format!("Google Elevation API status={}: {}", api_status, msg),
             });
         }
@@ -1194,7 +1243,10 @@ impl MapsRenderGateway {
                 }
             }
         }
-        let url = format!("https://tile.googleapis.com/v1/createSession?key={}", api_key);
+        let url = format!(
+            "https://tile.googleapis.com/v1/createSession?key={}",
+            api_key
+        );
         let body_json = serde_json::json!({
             "mapType": map_type,
             "language": "en-US",
@@ -1246,7 +1298,10 @@ impl MapsRenderGateway {
 
         let mut guard = self.tile_2d_sessions.write().await;
         guard.insert(map_type.to_string(), (session.clone(), expiry));
-        debug!("[MapsGateway] Created Google 2D Tiles session for {}", map_type);
+        debug!(
+            "[MapsGateway] Created Google 2D Tiles session for {}",
+            map_type
+        );
         Ok(session)
     }
 
@@ -1673,11 +1728,11 @@ mod tests {
         assert!(serialized.contains("/api/maps/3dtiles/tile?uri="));
 
         assert!(validate_3dtiles_uri("/v1/3dtiles/datasets/x/y.glb?session=1").is_ok());
-        assert!(
-            validate_3dtiles_uri("https://tile.googleapis.com/v1/3dtiles/a.glb?key=SHOULD_STRIP")
-                .unwrap()
-                .ends_with("/v1/3dtiles/a.glb")
-        );
+        assert!(validate_3dtiles_uri(
+            "https://tile.googleapis.com/v1/3dtiles/a.glb?key=SHOULD_STRIP"
+        )
+        .unwrap()
+        .ends_with("/v1/3dtiles/a.glb"));
         assert!(validate_3dtiles_uri("http://169.254.169.254/latest/meta-data").is_err());
         assert!(validate_3dtiles_uri("https://evil.example/v1/3dtiles/a.glb").is_err());
         assert!(validate_3dtiles_uri("/v1/3dtiles/../../etc/passwd").is_err());
@@ -1688,7 +1743,11 @@ mod tests {
         let (dir, gw) = temp_gateway("renders");
         let payload = br#"{"uri":"world://earth/35.6586,139.7454@250","vertices":512}"#;
         let receipt = gw
-            .put_render_artifact("worlds/tokyo_tower.render.json", payload, "application/json")
+            .put_render_artifact(
+                "worlds/tokyo_tower.render.json",
+                payload,
+                "application/json",
+            )
             .await
             .expect("put render artifact");
         assert!(receipt.l1_saved);
@@ -1708,7 +1767,10 @@ mod tests {
         assert_eq!(fetched.cache_header, "HIT-LOCAL");
         assert_eq!(fetched.bytes, payload);
 
-        assert!(gw.get_render_artifact("../escape.bin", false).await.is_err());
+        assert!(gw
+            .get_render_artifact("../escape.bin", false)
+            .await
+            .is_err());
         let stats = gw.stats();
         assert_eq!(stats.l1_hits, 1);
         assert_eq!(stats.render_puts, 1);

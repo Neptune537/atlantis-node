@@ -5,8 +5,8 @@
 //! local GPU/AI engine, or offload execution to a Tier 1 `AbyssalAnchor` Club Home Node via LL-HLS / .nautpak streaming.
 
 use atlantis_protocol::{
-    EpisodeProcessingRoute, EpisodeStreamDeliveryMode,
-    NarrativeAct, SavedEpisode, EpisodeFeedStatus,
+    EpisodeFeedStatus, EpisodeProcessingRoute, EpisodeStreamDeliveryMode, NarrativeAct,
+    SavedEpisode,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -97,12 +97,14 @@ impl EpisodeFeedService {
                 local_ai_model: "ollama:llama3.3:70b-instruct".into(),
             }
         } else {
-            let club_did = self.accepted_club_did.clone().unwrap_or_else(|| {
-                "did:atlantis:club_abyssal_anchor_primary".into()
-            });
-            let endpoint = self.accepted_club_endpoint.clone().unwrap_or_else(|| {
-                "https://node.atlantis.club/stream".into()
-            });
+            let club_did = self
+                .accepted_club_did
+                .clone()
+                .unwrap_or_else(|| "did:atlantis:club_abyssal_anchor_primary".into());
+            let endpoint = self
+                .accepted_club_endpoint
+                .clone()
+                .unwrap_or_else(|| "https://node.atlantis.club/stream".into());
 
             EpisodeProcessingRoute::ClubSpillover {
                 target_club_node_did: club_did,
@@ -142,11 +144,7 @@ impl EpisodeFeedService {
     }
 
     /// Advances playback timeline and applies narrative state deltas.
-    pub fn tick_playback(
-        &self,
-        episode_id: &str,
-        delta_seconds: f64,
-    ) -> Option<EpisodeFeedStatus> {
+    pub fn tick_playback(&self, episode_id: &str, delta_seconds: f64) -> Option<EpisodeFeedStatus> {
         let mut status_map = self.active_statuses.lock().unwrap();
         let status = status_map.get_mut(episode_id)?;
 
@@ -168,7 +166,11 @@ impl EpisodeFeedService {
 
     /// Retrieves an active episode playback status.
     pub fn get_status(&self, episode_id: &str) -> Option<EpisodeFeedStatus> {
-        self.active_statuses.lock().unwrap().get(episode_id).cloned()
+        self.active_statuses
+            .lock()
+            .unwrap()
+            .get(episode_id)
+            .cloned()
     }
 }
 
@@ -208,7 +210,10 @@ mod tests {
         let episode = make_test_episode(4096, 8192, 0.65);
 
         let route = service.evaluate_preflight_route(&episode);
-        assert!(matches!(route, EpisodeProcessingRoute::LocalExecution { .. }));
+        assert!(matches!(
+            route,
+            EpisodeProcessingRoute::LocalExecution { .. }
+        ));
 
         let status = service.ingest_episode(episode);
         assert!(!status.is_spillover);
@@ -243,7 +248,10 @@ mod tests {
             } => {
                 assert_eq!(target_club_node_did, "did:atlantis:club_houston_citadel");
                 assert_eq!(target_club_endpoint, "https://citadel.atlantis.club/api");
-                assert!(matches!(stream_delivery_mode, EpisodeStreamDeliveryMode::LowLatencyHls { .. }));
+                assert!(matches!(
+                    stream_delivery_mode,
+                    EpisodeStreamDeliveryMode::LowLatencyHls { .. }
+                ));
             }
             _ => panic!("Expected ClubSpillover route"),
         }
@@ -259,15 +267,21 @@ mod tests {
         service.ingest_episode(episode);
 
         // Advance 1000s -> Act 2
-        let s2 = service.tick_playback("ep_test_kaiju_breach_01", 1000.0).unwrap();
+        let s2 = service
+            .tick_playback("ep_test_kaiju_breach_01", 1000.0)
+            .unwrap();
         assert_eq!(s2.active_act, NarrativeAct::Act2Complication);
 
         // Advance another 1000s (2000s total) -> Act 3
-        let s3 = service.tick_playback("ep_test_kaiju_breach_01", 1000.0).unwrap();
+        let s3 = service
+            .tick_playback("ep_test_kaiju_breach_01", 1000.0)
+            .unwrap();
         assert_eq!(s3.active_act, NarrativeAct::Act3Climax);
 
         // Advance another 1000s (3000s total) -> Act 4
-        let s4 = service.tick_playback("ep_test_kaiju_breach_01", 1000.0).unwrap();
+        let s4 = service
+            .tick_playback("ep_test_kaiju_breach_01", 1000.0)
+            .unwrap();
         assert_eq!(s4.active_act, NarrativeAct::Act4Resolution);
     }
 }

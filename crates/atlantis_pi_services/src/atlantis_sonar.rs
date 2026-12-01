@@ -114,7 +114,13 @@ fn now_unix_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn sign_mesh_signal(key: &SigningKey, id: String, observed_ms: u64, node_tier: &str, entity: Value) -> Value {
+fn sign_mesh_signal(
+    key: &SigningKey,
+    id: String,
+    observed_ms: u64,
+    node_tier: &str,
+    entity: Value,
+) -> Value {
     let message_val = json!({
         "source_did": DID,
         "observed_at_unix_ms": observed_ms,
@@ -150,7 +156,11 @@ fn build_signed_station_event(status: &Value, key: &SigningKey, now_ms: u64) -> 
     let obs_ms = (measured * 1000.0) as u64;
     let daughter = status
         .get("active_daughter")
-        .and_then(|d| d.get("name").and_then(|n| n.as_str()).or_else(|| d.as_str()))
+        .and_then(|d| {
+            d.get("name")
+                .and_then(|n| n.as_str())
+                .or_else(|| d.as_str())
+        })
         .unwrap_or("");
     let active_op: String = daughter.chars().take(120).collect();
 
@@ -207,7 +217,13 @@ fn build_signed_trading_event(key: &SigningKey, now_ms: u64) -> Value {
         "attached_bounty_cyan": 2500.0,
         "claimed_by_guild_did": "did:atlantis:charter-trader-solana"
     });
-    sign_mesh_signal(key, format!("guild-solana-{}", now_ms), now_ms, "Abyssal", entity)
+    sign_mesh_signal(
+        key,
+        format!("guild-solana-{}", now_ms),
+        now_ms,
+        "Abyssal",
+        entity,
+    )
 }
 
 async fn curl_json(url: &str) -> Option<Value> {
@@ -378,10 +394,12 @@ async fn handle_sonar_socket(mut socket: WebSocket, state: Arc<SonarState>) {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
 
-    let state_dir = std::env::var("SONAR_STATE_DIR").map(PathBuf::from).unwrap_or_else(|_| {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/home/zero".to_string());
-        PathBuf::from(home).join(".local/state/atlantis-sonar")
-    });
+    let state_dir = std::env::var("SONAR_STATE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/home/zero".to_string());
+            PathBuf::from(home).join(".local/state/atlantis-sonar")
+        });
 
     let signing_key = load_identity(&state_dir)?;
     let pub_hex = hex_encode(&signing_key.verifying_key().to_bytes());
@@ -409,7 +427,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_state(state);
 
     let bind_addr = std::env::var("SONAR_BIND").unwrap_or_else(|_| "127.0.0.1:8086".to_string());
-    info!("Atlantis Signed Sonar Telemetry (Pure Rust) listening on http://{}", bind_addr);
+    info!(
+        "Atlantis Signed Sonar Telemetry (Pure Rust) listening on http://{}",
+        bind_addr
+    );
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     axum::serve(listener, app).await?;
 
@@ -430,7 +451,8 @@ mod tests {
             "last_chunk_timestamp": 1_795_902_219.0,
             "active_daughter": { "name": "Asterope" }
         });
-        let ev = build_signed_station_event(&valid_status, &key, now_ms).expect("fresh status signs");
+        let ev =
+            build_signed_station_event(&valid_status, &key, now_ms).expect("fresh status signs");
         assert_eq!(ev["did"], DID);
         assert!(ev["signature"].as_str().unwrap().len() == 128);
 
