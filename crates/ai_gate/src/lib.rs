@@ -24,7 +24,9 @@ pub use openrouter_routing::*;
 
 #[derive(Debug, Error)]
 pub enum AiGateError {
-    #[error("Price tampering or prompt injection blocked for SKU {0}: proposed {1}, catalog price {2}")]
+    #[error(
+        "Price tampering or prompt injection blocked for SKU {0}: proposed {1}, catalog price {2}"
+    )]
     PriceMismatchBlocked(String, f64, f64),
     #[error("SKU {0} does not exist in official store catalog")]
     UnknownSku(String),
@@ -150,7 +152,9 @@ impl RevolverChamber {
         if now_secs.saturating_sub(self.minute_window_start) >= 60 {
             self.minute_window_start = now_secs;
             self.current_minute_requests = 0;
-            if self.status == ChamberStatus::QuotaExhausted && self.current_day_requests < self.rate_limit_rpd {
+            if self.status == ChamberStatus::QuotaExhausted
+                && self.current_day_requests < self.rate_limit_rpd
+            {
                 self.status = ChamberStatus::Ready;
             }
         }
@@ -319,7 +323,11 @@ impl AiModelRevolver {
 
     /// Adds or replaces a free model chamber in the revolver cylinder.
     pub fn load_chamber(&mut self, chamber: RevolverChamber) {
-        if let Some(pos) = self.chambers.iter().position(|c| c.slot_id == chamber.slot_id) {
+        if let Some(pos) = self
+            .chambers
+            .iter()
+            .position(|c| c.slot_id == chamber.slot_id)
+        {
             self.chambers[pos] = chamber;
         } else {
             self.chambers.push(chamber);
@@ -337,7 +345,8 @@ impl AiModelRevolver {
                 is_gemini_fallback: true,
                 chamber_index: 0,
                 total_chambers: 0,
-                message: "No revolver chambers loaded; defaulting directly to Gemini Free Tier".to_string(),
+                message: "No revolver chambers loaded; defaulting directly to Gemini Free Tier"
+                    .to_string(),
             };
         }
 
@@ -354,7 +363,10 @@ impl AiModelRevolver {
                     is_gemini_fallback: false,
                     chamber_index: idx,
                     total_chambers: total,
-                    message: format!("Fired revolver chamber [{}] turn: {}", idx, self.chambers[idx].model_name),
+                    message: format!(
+                        "Fired revolver chamber [{}] turn: {}",
+                        idx, self.chambers[idx].model_name
+                    ),
                 };
             }
         }
@@ -376,7 +388,8 @@ impl AiModelRevolver {
             c.trip_rate_limit(now_secs, cooldown_secs);
             true
         } else if self.gemini_fallback.slot_id == slot_id {
-            self.gemini_fallback.trip_rate_limit(now_secs, cooldown_secs);
+            self.gemini_fallback
+                .trip_rate_limit(now_secs, cooldown_secs);
             true
         } else {
             false
@@ -397,11 +410,20 @@ impl AiModelRevolver {
     }
 
     /// Returns a diagnostic snapshot of all revolver chambers.
-    pub fn status_summary(&mut self, now_secs: u64) -> Vec<(String, ChamberStatus, u32, u32, bool)> {
+    pub fn status_summary(
+        &mut self,
+        now_secs: u64,
+    ) -> Vec<(String, ChamberStatus, u32, u32, bool)> {
         let mut list = Vec::new();
         for c in &mut self.chambers {
             let avail = c.is_available(now_secs);
-            list.push((c.slot_id.clone(), c.status, c.current_minute_requests, c.current_day_requests, avail));
+            list.push((
+                c.slot_id.clone(),
+                c.status,
+                c.current_minute_requests,
+                c.current_day_requests,
+                avail,
+            ));
         }
         let gemini_avail = self.gemini_fallback.is_available(now_secs);
         list.push((
@@ -479,7 +501,8 @@ impl LocalAiGate {
     pub fn route_counter_query(&self, requires_custom_negotiation: bool) -> AiRouteDecision {
         if requires_custom_negotiation {
             return AiRouteDecision::EscalatedToOwnerWebRtc {
-                reason: "Customer requested custom price or bespoke service negotiation".to_string(),
+                reason: "Customer requested custom price or bespoke service negotiation"
+                    .to_string(),
             };
         }
 

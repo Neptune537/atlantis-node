@@ -11,6 +11,8 @@ use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 use uuid::Uuid;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod durable;
 pub mod privacy_pool;
 /// Opt-in integer, asset-isolated staging engine. Legacy databases are not auto-migrated.
 pub mod v2;
@@ -108,7 +110,7 @@ impl TideLedgerEngine {
         }
     }
 
-    /// Credits initial fiat/token deposit into an account via a double-entry reserve entry.
+    /// Sets an opening balance for bootstrap/testing; this is not a journaled deposit.
     pub fn seed_account(&mut self, account_id: Uuid, initial_balance: f64) {
         self.balances.insert(account_id, initial_balance);
     }
@@ -144,7 +146,11 @@ impl TideLedgerEngine {
         }
 
         if sender_bal < amount {
-            return Err(LedgerError::InsufficientFunds(debit_account, sender_bal, amount));
+            return Err(LedgerError::InsufficientFunds(
+                debit_account,
+                sender_bal,
+                amount,
+            ));
         }
 
         *self.balances.get_mut(&debit_account).unwrap() -= amount;
@@ -277,9 +283,7 @@ impl TideLedgerEngine {
         let mut stmt = conn
             .prepare("SELECT key, value FROM metadata WHERE key = 'coral_holding_account'")
             .map_err(|e| LedgerError::DatabaseError(e.to_string()))?;
-        let holding_id_str: Option<String> = stmt
-            .query_row([], |row| row.get(1))
-            .ok();
+        let holding_id_str: Option<String> = stmt.query_row([], |row| row.get(1)).ok();
 
         let holding_id = holding_id_str
             .and_then(|s| Uuid::parse_str(&s).ok())
@@ -646,7 +650,9 @@ impl TideLedgerEngine {
             return Err(LedgerError::InvalidEscrowState(channel.channel_id));
         }
 
-        let streamed = channel.cumulative_streamed.clamp(0.0, channel.locked_deposit);
+        let streamed = channel
+            .cumulative_streamed
+            .clamp(0.0, channel.locked_deposit);
         let dividend = (streamed * club_dividend_rate).max(0.0);
         let recipient_payout = streamed - dividend;
         let refund = (channel.locked_deposit - streamed).max(0.0);
@@ -783,7 +789,11 @@ pub struct CoralStateChannel {
 impl CoralStateChannel {
     /// Records an off-ledger signed micro-tip or per-second GPU compute tick without touching
     /// the main ledger until batch settlement.
-    pub fn stream_micro_tip(&mut self, delta_amount: f64, signature: impl Into<String>) -> Result<f64, LedgerError> {
+    pub fn stream_micro_tip(
+        &mut self,
+        delta_amount: f64,
+        signature: impl Into<String>,
+    ) -> Result<f64, LedgerError> {
         if self.is_settled {
             return Err(LedgerError::InvalidEscrowState(self.channel_id));
         }
@@ -886,12 +896,15 @@ impl SubscriptionLedger {
         )?;
 
         let period_seconds = 30 * 24 * 3600;
-        let entry = self.subscriptions.entry(user_account).or_insert(SubscriptionRecord {
-            user_account,
-            staked_usd,
-            active_until_timestamp: timestamp + period_seconds,
-            total_cyan_allocated: 0.0,
-        });
+        let entry = self
+            .subscriptions
+            .entry(user_account)
+            .or_insert(SubscriptionRecord {
+                user_account,
+                staked_usd,
+                active_until_timestamp: timestamp + period_seconds,
+                total_cyan_allocated: 0.0,
+            });
         entry.staked_usd = staked_usd;
         entry.active_until_timestamp = timestamp + period_seconds;
 
@@ -946,7 +959,11 @@ impl SubscriptionLedger {
         timestamp: u64,
     ) -> Result<(CoralEscrowVault, LedgerTransaction), LedgerError> {
         if annual_stake_usd + 1e-9 < 12.0 {
-            return Err(LedgerError::InsufficientFunds(node_account, annual_stake_usd, 12.0));
+            return Err(LedgerError::InsufficientFunds(
+                node_account,
+                annual_stake_usd,
+                12.0,
+            ));
         }
 
         // 1. Lock the $12.00 annual stake in Coral Escrow Vault
@@ -1007,7 +1024,9 @@ impl SubscriptionLedger {
             .ok_or(LedgerError::InvalidEscrowState(escrow_id))?;
 
         let monthly_drip = self.engine.monthly_subscription_fee_usd;
-        if vault.status != EscrowStatus::AuthorizedLocked || vault.locked_amount + 1e-9 < monthly_drip {
+        if vault.status != EscrowStatus::AuthorizedLocked
+            || vault.locked_amount + 1e-9 < monthly_drip
+        {
             return Err(LedgerError::InvalidEscrowState(escrow_id));
         }
 
@@ -1149,13 +1168,22 @@ mod tests {
         ledger.seed_account(club_treasury, 0.0);
 
         let vault = ledger
-            .lock_coral_escrow(job_id, buyer, club_treasury, AtlantisAsset::Usdc, 50.0, 1_700_000_000)
+            .lock_coral_escrow(
+                job_id,
+                buyer,
+                club_treasury,
+                AtlantisAsset::Usdc,
+                50.0,
+                1_700_000_000,
+            )
             .expect("escrow lock should succeed");
 
         assert_eq!(ledger.balances[&buyer], 50.0);
         assert_eq!(ledger.balances[&ledger.coral_vault_holding_account], 50.0);
 
-        let report_mid = ledger.verify_audit_invariants().expect("invariants valid while locked");
+        let report_mid = ledger
+            .verify_audit_invariants()
+            .expect("invariants valid while locked");
         assert_eq!(report_mid.active_escrow_locked, 50.0);
 
         let (worker_tx, div_tx) = ledger
@@ -1168,9 +1196,67 @@ mod tests {
         assert!((ledger.balances[&club_treasury] - 1.0).abs() < 1e-6);
         assert!((ledger.balances[&ledger.coral_vault_holding_account]).abs() < 1e-6);
 
-        let report_final = ledger.verify_audit_invariants().expect("invariants valid after release");
+        let report_final = ledger
+            .verify_audit_invariants()
+            .expect("invariants valid after release");
         assert!(report_final.invariants_passed);
         assert_eq!(report_final.total_transactions, 3);
+    }
+
+    #[test]
+    fn audit_rejects_corrupt_transaction_identity_and_escrow() {
+        let mut ledger = TideLedgerEngine::new();
+        let sender = Uuid::new_v4();
+        let receiver = Uuid::new_v4();
+        ledger.seed_account(sender, 10.0);
+        ledger.seed_account(receiver, 0.0);
+        let tx = ledger
+            .record_double_entry(
+                LedgerTxType::Stake,
+                Uuid::new_v4(),
+                sender,
+                receiver,
+                AtlantisAsset::Usdc,
+                2.0,
+                1,
+            )
+            .unwrap();
+        assert!(ledger.verify_audit_invariants().is_ok());
+
+        ledger.transactions.push(tx.clone());
+        assert!(
+            ledger.verify_audit_invariants().is_err(),
+            "duplicate transaction ID"
+        );
+        ledger.transactions.pop();
+        ledger.transactions[0].credit_account = sender;
+        assert!(ledger.verify_audit_invariants().is_err(), "self transfer");
+        ledger.transactions[0].credit_account = receiver;
+        ledger.transactions[0].amount = 0.0;
+        assert!(ledger.verify_audit_invariants().is_err(), "zero amount");
+        ledger.transactions[0].amount = tx.amount;
+        ledger.balances.insert(receiver, f64::NAN);
+        assert!(
+            ledger.verify_audit_invariants().is_err(),
+            "non-finite balance"
+        );
+        ledger.balances.insert(receiver, 2.0);
+        let vault = ledger
+            .lock_coral_escrow(
+                Uuid::new_v4(),
+                sender,
+                receiver,
+                AtlantisAsset::Usdc,
+                1.0,
+                2,
+            )
+            .unwrap();
+        assert!(ledger.verify_audit_invariants().is_ok());
+        ledger.escrows.get_mut(&vault.id).unwrap().locked_amount = f64::NAN;
+        assert!(
+            ledger.verify_audit_invariants().is_err(),
+            "non-finite escrow"
+        );
     }
 
     #[test]
@@ -1185,7 +1271,14 @@ mod tests {
         ledger.seed_account(club_treasury, 0.0);
 
         let mut channel = ledger
-            .open_state_channel(listener, dj, club_treasury, AtlantisAsset::Cyan, 10.0, 1_700_000_100)
+            .open_state_channel(
+                listener,
+                dj,
+                club_treasury,
+                AtlantisAsset::Cyan,
+                10.0,
+                1_700_000_100,
+            )
             .expect("open state channel");
 
         for i in 0..50 {
@@ -1205,7 +1298,9 @@ mod tests {
         assert!((ledger.balances[&club_treasury] - 0.10).abs() < 1e-6);
         assert!((ledger.balances[&listener] - 20.0).abs() < 1e-6);
 
-        let report = ledger.verify_audit_invariants().expect("invariants should pass");
+        let report = ledger
+            .verify_audit_invariants()
+            .expect("invariants should pass");
         assert_eq!(report.active_escrow_locked, 0.0);
     }
 
@@ -1249,12 +1344,21 @@ mod tests {
 
         // Attendee buys ticket for 100.0 USDC
         ledger
-            .purchase_event_ticket(attendee, event_id, 100.0, AtlantisAsset::Usdc, 1_700_000_000)
+            .purchase_event_ticket(
+                attendee,
+                event_id,
+                100.0,
+                AtlantisAsset::Usdc,
+                1_700_000_000,
+            )
             .expect("Ticket purchase failed");
 
         assert_eq!(*ledger.balances.get(&attendee).unwrap(), 0.0);
         assert_eq!(
-            *ledger.balances.get(&ledger.coral_vault_holding_account).unwrap(),
+            *ledger
+                .balances
+                .get(&ledger.coral_vault_holding_account)
+                .unwrap(),
             100.0
         );
 
@@ -1278,13 +1382,7 @@ mod tests {
         ];
 
         let txs = ledger
-            .execute_event_split_payout(
-                event_id,
-                100.0,
-                AtlantisAsset::Usdc,
-                &rules,
-                1_700_005_000,
-            )
+            .execute_event_split_payout(event_id, 100.0, AtlantisAsset::Usdc, &rules, 1_700_005_000)
             .expect("Split payout execution failed");
 
         assert_eq!(txs.len(), 3);
@@ -1292,7 +1390,10 @@ mod tests {
         assert_eq!(*ledger.balances.get(&performer).unwrap(), 30.0);
         assert_eq!(*ledger.balances.get(&app_developer).unwrap(), 10.0);
         assert_eq!(
-            *ledger.balances.get(&ledger.coral_vault_holding_account).unwrap(),
+            *ledger
+                .balances
+                .get(&ledger.coral_vault_holding_account)
+                .unwrap(),
             0.0
         );
 
@@ -1311,7 +1412,13 @@ mod tests {
         ledger.seed_account(network_pool, 0.0);
 
         let (vault, month1_tx) = sub_ledger
-            .provision_google_pay_annual_node_stake(&mut ledger, store_node, network_pool, 12.0, 1_700_000_000)
+            .provision_google_pay_annual_node_stake(
+                &mut ledger,
+                store_node,
+                network_pool,
+                12.0,
+                1_700_000_000,
+            )
             .expect("Google Pay $12 stake provisioning should succeed");
 
         assert!((month1_tx.amount - 1.0).abs() < 1e-6);
@@ -1322,7 +1429,11 @@ mod tests {
         // Drip remaining 11 months ($1.00 each month)
         for m in 2..=12 {
             let tx = sub_ledger
-                .drip_monthly_stake_to_network_pool(&mut ledger, vault.id, 1_700_000_000 + m * 2_592_000)
+                .drip_monthly_stake_to_network_pool(
+                    &mut ledger,
+                    vault.id,
+                    1_700_000_000 + m * 2_592_000,
+                )
                 .expect("Monthly drip should succeed");
             assert!((tx.amount - 1.0).abs() < 1e-6);
         }
@@ -1332,4 +1443,3 @@ mod tests {
         assert!(ledger.verify_audit_invariants().is_ok());
     }
 }
-

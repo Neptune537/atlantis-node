@@ -259,8 +259,10 @@ impl Default for TheaterNodeDivision {
             sound_worker_did: "did:atlantis:sebastian-edgecrab-tier3".to_string(),
             sound_worker_role: "Sebastian (Court Conductor & Atlantis Audio Daemon)".to_string(),
             visual_engine_did: "did:atlantis:ursula-node-manager".to_string(),
-            visual_engine_role: "Ursula (Pelagic Node Manager & Lumeria Graphical Orchestrator)".to_string(),
-            visual_engine_target: "Lumeria (Lemuria WebGPU / Cook-Torrance GGX PBR / Nautilus World)".to_string(),
+            visual_engine_role: "Ursula (Pelagic Node Manager & Lumeria Graphical Orchestrator)"
+                .to_string(),
+            visual_engine_target:
+                "Lumeria (Lemuria WebGPU / Cook-Torrance GGX PBR / Nautilus World)".to_string(),
         }
     }
 }

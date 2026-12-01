@@ -3,8 +3,8 @@
 //! Acts as the local validator, Sonar WebSocket/WebTransport relay, Coral Escrow
 //! gatekeeper, and Local AI Gate host for a Club or Solo Operator.
 
-pub mod lemuria_bridge;
 pub mod fortress_theater_service;
+pub mod lemuria_bridge;
 pub use fortress_theater_service::*;
 pub mod charter_plugin;
 pub use charter_plugin::*;
@@ -16,7 +16,13 @@ pub use fusion::*;
 pub mod service_gate;
 pub use service_gate::*;
 
+pub mod car_sentry;
+pub use car_sentry::*;
+
 pub mod app_baseline_merge;
+pub mod floor_one;
+pub mod kuroshio_server;
+pub mod sessions;
 pub use app_baseline_merge::*;
 pub mod car_sentry;
 pub use car_sentry::*;
@@ -118,9 +124,7 @@ impl ClubOfficerRole {
     pub fn can_guard_gate(&self) -> bool {
         matches!(
             self,
-            Self::PresidentOrMaster
-                | Self::SergeantAtArmsOrMarshal
-                | Self::TylerOrEnforcer
+            Self::PresidentOrMaster | Self::SergeantAtArmsOrMarshal | Self::TylerOrEnforcer
         )
     }
 }
@@ -707,6 +711,7 @@ impl GoogleJwksVerifier {
     pub fn verify_and_bind_jwt(
         &self,
         jwt_token: &str,
+        current_time_s: Option<u64>,
     ) -> Result<VerifiedAtlantisSession, String> {
         self.verify_and_bind_jwt_at(jwt_token, None)
     }
@@ -940,7 +945,8 @@ impl ClubHomeNode {
         let club_treasury_account = Uuid::new_v4();
         ledger.seed_account(club_treasury_account, 0.0);
         let subscription_ledger = tide_ledger::SubscriptionLedger::new(&mut ledger, 100_000.0);
-        let club_identity = PearlEnclaveIdentity::from_label(&format!("club-identity-{}", node_id_str));
+        let club_identity =
+            PearlEnclaveIdentity::from_label(&format!("club-identity-{}", node_id_str));
         let registry = ClubHomeNodeRegistry::new(&node_id_str, club_identity);
         let siren_radio_daemon = FortressTheaterService::new(
             format!("fortress-{}", node_id_str),
@@ -1011,7 +1017,9 @@ impl ClubHomeNode {
             .registry
             .club_identity
             .sign_event(&self.club_node_id, event, timestamp)
-            .map_err(|e| LedgerError::DatabaseError(format!("Signature generation failed: {}", e)))?;
+            .map_err(|e| {
+                LedgerError::DatabaseError(format!("Signature generation failed: {}", e))
+            })?;
 
         self.consensus.append_and_commit(envelope.clone());
 
@@ -1049,9 +1057,12 @@ impl ClubHomeNode {
             .registry
             .club_identity
             .sign_event(&self.club_node_id, event, timestamp)
-            .map_err(|e| LedgerError::DatabaseError(format!("Signature generation failed: {}", e)))?;
+            .map_err(|e| {
+                LedgerError::DatabaseError(format!("Signature generation failed: {}", e))
+            })?;
 
-        self.consensus.append_and_commit(settlement_envelope.clone());
+        self.consensus
+            .append_and_commit(settlement_envelope.clone());
 
         Ok((worker_tx, dividend_tx, settlement_envelope))
     }
@@ -1333,10 +1344,13 @@ mod tests {
         dtn.submit_or_buffer(env.clone());
         assert_eq!(dtn.buffered_count(), 1);
 
-        dtn.persist_to_disk(&spool_path).expect("persist should succeed");
+        dtn.persist_to_disk(&spool_path)
+            .expect("persist should succeed");
 
         let mut recovered_dtn = DtnBundleStore::new(false);
-        let loaded_count = recovered_dtn.load_from_disk(&spool_path).expect("load should succeed");
+        let loaded_count = recovered_dtn
+            .load_from_disk(&spool_path)
+            .expect("load should succeed");
         assert_eq!(loaded_count, 1);
         assert_eq!(recovered_dtn.buffered_count(), 1);
 
@@ -1383,7 +1397,12 @@ mod tests {
         club_node
             .assign_officer_role(initiate_did, ClubOfficerRole::PresidentOrMaster)
             .expect("role assignment should succeed");
-        assert!(club_node.operatives.get(initiate_did).unwrap().primary_role.is_executive());
+        assert!(club_node
+            .operatives
+            .get(initiate_did)
+            .unwrap()
+            .primary_role
+            .is_executive());
 
         // 2. Ingest private high-precision GPS to vault
         let raw_gps = PrivateLocationTelemetry {
@@ -1400,13 +1419,20 @@ mod tests {
             .expect("vault update should succeed");
 
         // 3. Team view sees exact coordinates
-        let team_view = club_node.get_team_radar_view(initiate_did).expect("team view available");
+        let team_view = club_node
+            .get_team_radar_view(initiate_did)
+            .expect("team view available");
         assert_eq!(team_view.latitude_deg, 35.6586);
 
         // 4. Public network view only sees obfuscated sector
-        let public_view = club_node.get_public_network_view(initiate_did).expect("public view available");
+        let public_view = club_node
+            .get_public_network_view(initiate_did)
+            .expect("public view available");
         match public_view {
-            PublicLocationDisclosure::ObfuscatedSector { sector_id, publisher_did } => {
+            PublicLocationDisclosure::ObfuscatedSector {
+                sector_id,
+                publisher_did,
+            } => {
                 assert_eq!(sector_id, 8820);
                 assert_eq!(publisher_did, initiate_did);
             }
