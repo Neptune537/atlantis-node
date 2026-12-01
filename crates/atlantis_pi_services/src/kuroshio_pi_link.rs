@@ -911,8 +911,20 @@ pub async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let self_hostname = hostname_detected();
-    let cluster_token = std::fs::read_to_string("/home/zero/projects/Kuroshio Gyre/data/.vault_cluster_token")
-        .unwrap_or_else(|_| "kuroshio_default_secret_cluster_token".into());
+    // Prefer env / ATLANTIS_DATA_DIR; retain Triton layout only as last-resort fallback.
+    let data_dir = std::env::var("KUROSHIO_DATA_DIR")
+        .or_else(|_| std::env::var("ATLANTIS_DATA_DIR"))
+        .unwrap_or_else(|_| "/home/zero/projects/Kuroshio Gyre/data".into());
+    let token_path = std::env::var("KUROSHIO_VAULT_CLUSTER_TOKEN_PATH").unwrap_or_else(|_| {
+        format!("{}/.vault_cluster_token", data_dir.trim_end_matches('/'))
+    });
+    let cluster_token = std::fs::read_to_string(&token_path).unwrap_or_else(|_| {
+        tracing::warn!(
+            "vault cluster token missing at {}; using ephemeral default (set KUROSHIO_VAULT_CLUSTER_TOKEN_PATH)",
+            token_path
+        );
+        "kuroshio_default_secret_cluster_token".into()
+    });
 
     let (lan_ip, bt_mac) = detect_interfaces(&self_node_id);
     info!(
@@ -920,10 +932,15 @@ pub async fn main() -> Result<(), Box<dyn std::error::Error>> {
         self_node_id, self_hostname, lan_ip, bt_mac
     );
 
-    let dtn_path = PathBuf::from(format!(
-        "/home/zero/projects/Kuroshio Gyre/data/{}_dtn_store.json",
-        self_node_id
-    ));
+    let dtn_path = std::env::var("KUROSHIO_DTN_STORE_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from(format!(
+                "{}/{}_dtn_store.json",
+                data_dir.trim_end_matches('/'),
+                self_node_id
+            ))
+        });
 
     let state = Arc::new(AppState::new(
         self_node_id.clone(),
