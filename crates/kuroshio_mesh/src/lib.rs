@@ -5,7 +5,10 @@
 
 pub mod htlc_geofence;
 pub mod oracle_verification;
+pub mod oracle_verification;
 pub mod temporal_anchor;
+pub mod temporal_anchor;
+pub mod temporal_trust;
 pub mod temporal_trust;
 pub mod transport;
 
@@ -15,7 +18,7 @@ pub use htlc_geofence::{
 };
 pub use transport::{
     BrowserMeshTransport, ChannelReliability, MeshEnvelope, MeshPayload, PeerConnectionState,
-    WebRtcDataChannelPeer,
+    RollbackNetcodeMeshBridge, RollbackSnapshot, WebRtcDataChannelPeer,
 };
 
 #[cfg(test)]
@@ -164,5 +167,43 @@ mod tests {
         // Claimer gets 500 - 2% (10.0) = 490.0
         assert_eq!(*ledger.balances.get(&claimer).unwrap(), 490.0);
         assert_eq!(*ledger.balances.get(&treasury).unwrap(), 10.0);
+    }
+
+    #[test]
+    fn test_rollback_netcode_over_kuroshio_mesh_sync_and_misprediction_recovery() {
+        let mut transport = BrowserMeshTransport::new("peer-alpha".to_string());
+        transport.on_peer_connected(
+            "peer-bravo".to_string(),
+            ChannelReliability::UnreliableLossTolerant {
+                max_packet_life_time_ms: 50,
+            },
+        );
+
+        let mut bridge = RollbackNetcodeMeshBridge::new(4);
+        let env10 =
+            bridge.record_local_frame(&mut transport, 10, 0x05, b"state_f10".to_vec(), 1000);
+        assert_eq!(transport.outgoing_queue.len(), 1);
+
+        let expected_hash = match env10.payload {
+            MeshPayload::RollbackStateFrame {
+                frame_number,
+                state_hash,
+                ..
+            } => {
+                assert_eq!(frame_number, 10);
+                state_hash
+            }
+            _ => panic!("Expected RollbackStateFrame"),
+        };
+
+        assert!(bridge.verify_or_rollback(10, &expected_hash).is_ok());
+
+        let tampered_hash = [0xAAu8; 32];
+        let rollback_snap = bridge
+            .verify_or_rollback(10, &tampered_hash)
+            .expect_err("Mismatch must trigger rollback");
+        let snap = rollback_snap.expect("Authoritative frame 10 snapshot must be present");
+        assert_eq!(snap.frame_number, 10);
+        assert_eq!(snap.state_bytes, b"state_f10");
     }
 }

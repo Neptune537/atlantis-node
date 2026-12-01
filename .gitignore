@@ -15,3 +15,7 @@ provisioned_nodes/
 *.sqlite-journal
 *.sqlite-wal
 *.sqlite-shm
+
+__pycache__/
+*.pyc
+

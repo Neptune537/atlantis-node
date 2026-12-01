@@ -252,12 +252,56 @@ impl DigitalDoorPass {
         );
 
         verifying_key
-            .verify(msg.as_bytes(), &sig)
+            .verify_strict(msg.as_bytes(), &sig)
             .map_err(|e| AtlantisProtocolError::CryptoError(e.to_string()))
     }
 
+    pub const FOUNDING_GUILD_VALIDITY_SECS: u64 = 7 * 86_400;
+
     pub fn is_valid_at(&self, current_time_s: u64) -> bool {
         current_time_s >= self.valid_from_s && current_time_s <= self.valid_until_s
+    }
+
+    /// Strict Founding Guild credential verification:
+    /// checks Ed25519 strict signature, issuer allowlist, campaign (`event_id`),
+    /// optional club binding, authenticated recipient DID, and validity window.
+    pub fn verify_founding_guild(
+        &self,
+        expected_campaign_id: Uuid,
+        expected_club_id: Option<Uuid>,
+        expected_attendee_did: &str,
+        approved_issuer_dids: &[String],
+        current_time_s: u64,
+    ) -> Result<(), AtlantisProtocolError> {
+        self.verify_signature()?;
+        if !approved_issuer_dids.iter().any(|d| d == &self.issuer_did) {
+            return Err(AtlantisProtocolError::CryptoError(
+                "Pass issuer DID is not in approved campaign allowlist".to_string(),
+            ));
+        }
+        if self.event_id != expected_campaign_id {
+            return Err(AtlantisProtocolError::CryptoError(
+                "Pass event_id does not match campaign".to_string(),
+            ));
+        }
+        if let Some(club_id) = expected_club_id {
+            if self.club_id != club_id {
+                return Err(AtlantisProtocolError::CryptoError(
+                    "Pass club_id does not match target club".to_string(),
+                ));
+            }
+        }
+        if self.attendee_did != expected_attendee_did {
+            return Err(AtlantisProtocolError::CryptoError(
+                "Pass attendee_did does not match authenticated recipient".to_string(),
+            ));
+        }
+        if !self.is_valid_at(current_time_s) {
+            return Err(AtlantisProtocolError::CryptoError(
+                "Pass is outside its validity window".to_string(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -412,6 +456,99 @@ mod social_tests {
         let mut tampered = pass.clone();
         tampered.tier = MembershipTier::Guest;
         assert!(tampered.verify_signature().is_err());
+    }
+
+    #[test]
+    fn test_founding_guild_verification_enforces_allowlist_scope_and_expiry() {
+        let approved_issuer = PearlEnclaveIdentity::from_label("founding-guild-campaign-v1");
+        let rogue_issuer = PearlEnclaveIdentity::from_label("rogue-signer");
+        let recipient = PearlEnclaveIdentity::from_label("guild-founder-bob");
+        let other = PearlEnclaveIdentity::from_label("guild-other-carol");
+
+        let campaign_id = Uuid::new_v4();
+        let wrong_campaign = Uuid::new_v4();
+        let club_id = Uuid::new_v4();
+        let valid_from = 1_700_000_000;
+        let valid_until = valid_from + DigitalDoorPass::FOUNDING_GUILD_VALIDITY_SECS;
+
+        let pass = DigitalDoorPass::issue(
+            &approved_issuer,
+            Uuid::new_v4(),
+            campaign_id,
+            club_id,
+            recipient.did(),
+            MembershipTier::VipPatron,
+            valid_from,
+            valid_until,
+        )
+        .expect("Founding Guild pass issuance failed");
+
+        let allowlist = vec![approved_issuer.did().to_string()];
+        assert!(pass
+            .verify_founding_guild(
+                campaign_id,
+                Some(club_id),
+                recipient.did(),
+                &allowlist,
+                valid_from + 120
+            )
+            .is_ok());
+
+        // Wrong campaign rejected
+        assert!(pass
+            .verify_founding_guild(
+                wrong_campaign,
+                Some(club_id),
+                recipient.did(),
+                &allowlist,
+                valid_from + 120
+            )
+            .is_err());
+
+        // Wrong recipient rejected
+        assert!(pass
+            .verify_founding_guild(
+                campaign_id,
+                Some(club_id),
+                other.did(),
+                &allowlist,
+                valid_from + 120
+            )
+            .is_err());
+
+        // Expired pass rejected
+        assert!(pass
+            .verify_founding_guild(
+                campaign_id,
+                Some(club_id),
+                recipient.did(),
+                &allowlist,
+                valid_until + 1
+            )
+            .is_err());
+
+        // Validly signed pass from unapproved signer MUST be rejected
+        let rogue_pass = DigitalDoorPass::issue(
+            &rogue_issuer,
+            Uuid::new_v4(),
+            campaign_id,
+            club_id,
+            recipient.did(),
+            MembershipTier::VipPatron,
+            valid_from,
+            valid_until,
+        )
+        .expect("rogue signing");
+        assert!(rogue_pass.verify_signature().is_ok());
+        assert!(rogue_pass
+            .verify_founding_guild(
+                campaign_id,
+                Some(club_id),
+                recipient.did(),
+                &allowlist,
+                valid_from + 120
+            )
+            .is_err());
     }
 
     #[test]

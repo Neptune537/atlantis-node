@@ -64,7 +64,13 @@ curl -sSL https://raw.githubusercontent.com/Neptune537/atlantis-node/master/scri
 | **`atlantis_protocol`** | [`crates/atlantis_protocol`](crates/atlantis_protocol) | Canonical protocol schemas, wire envelopes, and cryptographic DID bindings. |
 | **`olympus`** | [`crates/olympus`](crates/olympus) | Root authority keystone, Pearl Enclave salt derivation, and anchor verification. |
 | **`solana_programs`** | [`crates/solana_programs`](crates/solana_programs) | On-chain Anchor / Token-2022 smart contract programs for Solana settlement. |
-| **`ai_gate`** | [`crates/ai_gate`](crates/ai_gate) | Subsurface LLM gateway and inference bridge for pelagic edge workers. |
+| **`ai_gate`** | [`crates/ai_gate`](crates/ai_gate) | Subsurface LLM gateway, `AiModelRevolver` cylinder, and Gemini 4 fallback bridge. |
+| **`atlantis_pi_services`** | [`crates/atlantis_pi_services`](crates/atlantis_pi_services) | Pure Rust edge binaries: `ai_revolver_gateway` (`:8084`), `codex_studio` (`:5050`), `siren_radio_broadcaster` (`:8082`), `cinema_media_service` (`:8085`). |
+
+### Cluster Key Vault & SBIR Compliance Audit Agent (`home_node`)
+- **Encrypted Key Vault (`network_vault.rs`)**: Stores Gemini, OpenAI, Groq, OpenRouter, and Cloudflare API keys encrypted at rest in `cluster_vault.enc.json` (`ChaCha20-Poly1305`, mode `0600`), with masked listing (`GET /api/vault/keys`), key creation/deletion (`POST /api/vault/keys`, `DELETE /api/vault/keys/:key_name`), and cluster-token-gated (`X-Atlantis-Vault-Token`) LAN export/import/peer-sync (`/api/vault/export`, `/api/vault/import`, `/api/vault/sync-peer`).
+- **SBIR Compliance Audit Agent (`sbir_audit_agent.rs`)**: Evaluates NIST SP 800-171 Rev2, CMMC Level 2, and AFWERX/NavalX SBIR Phase I readiness (`GET /api/audit/sbir`, `POST /api/audit/sbir/run`) using deterministic control checks plus optional structured `gemini-4-carbon` Interactions API v1 (or OpenAI `gpt-4o`) analysis, strictly excluding raw secret values.
+- **AI Revolver & Codex Studio (`:8084`, `:5050`)**: Support **Google Gemini 4** (`gemini-4-hydrogen`, `gemini-4-argon`, `gemini-4-carbon`, `gemini-3.5-flash-lite`) via `POST https://generativelanguage.googleapis.com/v1/interactions` (`x-goog-api-key`), OpenAI (`gpt-4o`, `o3-mini`), multimodal image/PDF inputs, and live SSE streaming.
 
 ---
 

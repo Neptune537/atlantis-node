@@ -24,6 +24,17 @@ pub mod floor_one;
 pub mod kuroshio_server;
 pub mod sessions;
 pub use app_baseline_merge::*;
+pub mod car_sentry;
+pub use car_sentry::*;
+pub mod floor_one;
+pub mod kuroshio_server;
+pub mod sessions;
+pub mod studio_room_service;
+pub use studio_room_service::*;
+pub mod founding_guild;
+pub mod maps_gateway;
+pub mod network_vault;
+pub mod sbir_audit_agent;
 
 use ai_gate::LocalAiGate;
 use atlantis_protocol::{AtlantisAsset, JobCategory, KuroshioEventEnvelope, KuroshioEventPayload};
@@ -472,6 +483,52 @@ impl SolanaWalletLinkChallenge {
     }
 }
 
+/// Expiring one-time challenge used to cryptographically bind an edge Home Node / device
+/// to an authenticated Google/Apple Atlantis principal with Ed25519 proof of possession.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeClaimChallenge {
+    pub principal_did: String,
+    pub node_id: String,
+    pub node_pubkey_hex: String,
+    pub nonce: String,
+    pub issued_at_s: u64,
+    pub expires_at_s: u64,
+}
+
+impl NodeClaimChallenge {
+    /// Constructs canonical ASCII challenge message for node hardware key signature.
+    pub fn signing_message(&self) -> String {
+        format!(
+            "KUROSHIO_NODE_CLAIM_V1\ndid:{}\nnode:{}\npubkey:{}\nnonce:{}\nexpires:{}",
+            self.principal_did, self.node_id, self.node_pubkey_hex, self.nonce, self.expires_at_s
+        )
+    }
+
+    /// Verifies node's Ed25519 signature over `signing_message()` and checks expiry.
+    pub fn verify_node_signature(
+        &self,
+        signature_hex: &str,
+        current_time_s: u64,
+    ) -> Result<(), String> {
+        if current_time_s > self.expires_at_s {
+            return Err("Node claim challenge has expired".to_string());
+        }
+        let target_did = format!("did:atlantis:{}", self.node_pubkey_hex);
+        let verifying_key = PearlEnclaveIdentity::verifying_key_from_did(&target_did)
+            .map_err(|e| format!("Invalid node public key: {}", e))?;
+        let sig_bytes = atlantis_protocol::hex_to_bytes(signature_hex)
+            .map_err(|e| format!("Invalid signature hex: {}", e))?;
+        let sig_arr: [u8; 64] = sig_bytes
+            .try_into()
+            .map_err(|_| "Node Ed25519 signature must be 64 bytes".to_string())?;
+        let sig = ed25519_dalek::Signature::from_bytes(&sig_arr);
+        use ed25519_dalek::Verifier;
+        verifying_key
+            .verify(self.signing_message().as_bytes(), &sig)
+            .map_err(|_| "Node Ed25519 signature verification failed".to_string())
+    }
+}
+
 /// JSON Web Key (JWK) descriptor fetched from Google (`https://www.googleapis.com/oauth2/v3/certs`)
 /// or Apple ID (`https://appleid.apple.com/auth/keys`) JWKS endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -689,7 +746,11 @@ impl GoogleJwksVerifier {
 
     /// Deterministically verifies a Google or Apple ID OIDC JWT token and derives the user's
     /// stable `did:atlantis:<hex>` principal and session token.
-    pub fn verify_and_bind_jwt(&self, jwt_token: &str) -> Result<VerifiedAtlantisSession, String> {
+    pub fn verify_and_bind_jwt(
+        &self,
+        jwt_token: &str,
+        current_time_s: Option<u64>,
+    ) -> Result<VerifiedAtlantisSession, String> {
         self.verify_and_bind_jwt_at(jwt_token, None)
     }
 
@@ -955,6 +1016,8 @@ pub struct ClubHomeNode {
     pub siren_radio_daemon: FortressTheaterService,
     /// Charter Quantitative Trading & Multi-Agent Strategy Plugin for Team 7 Nautilus office.
     pub charter_plugin: CharterNodeService,
+    /// Lemuria Studio 3D Virtual Workshop Room inside the HeavenlyBound Fortress Node.
+    pub studio_room: LemuriaStudioRoomService,
     /// Sovereign subscription ledger managing annual store node stakes and monthly drips.
     pub subscription_ledger: tide_ledger::SubscriptionLedger,
 }
@@ -978,6 +1041,7 @@ impl ClubHomeNode {
             42.0,
         );
         let charter_plugin = CharterNodeService::new("room_team7_office");
+        let studio_room = LemuriaStudioRoomService::new("room_lemuria_studio");
         let charter_manifest =
             charter_plugin.to_mini_app_manifest(&format!("did:atlantis:{}", node_id_str));
         let mut installed_extensions = std::collections::HashMap::new();
@@ -999,6 +1063,7 @@ impl ClubHomeNode {
             crowd_fusion: CrowdRadarFusionEngine::default(),
             siren_radio_daemon,
             charter_plugin,
+            studio_room,
             subscription_ledger,
         }
     }
@@ -1347,8 +1412,13 @@ mod tests {
     #[test]
     fn oidc_and_wallet_fail_closed() {
         let mut verifier = GoogleJwksVerifier::new("client");
-        let forged =
-            "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        // Synthetic fail-closed vector (assembled at runtime so scanners do not treat it as a live JWT).
+        let forged = [
+            "eyJhbGciOiJSUzI1NiJ9",
+            "eyJzdWIiOiJhIn0",
+            "not-a-live-credential-signature",
+        ]
+        .join(".");
         assert!(verifier.verify_and_bind_jwt(forged).is_err());
         let wallet = PearlEnclaveIdentity::from_label("wallet-security-test");
         let address = wallet

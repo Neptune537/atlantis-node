@@ -1,0 +1,36 @@
+name: "Spec Sheet Task"
+description: "Track an individual milestone task or bug linked to a parent SPEC-XXX Epic Issue"
+title: "[SPEC-XXX] Task: "
+labels: ["spec-task"]
+body:
+  - type: input
+    id: parent_epic
+    attributes:
+      label: "Parent Spec ID & Epic Issue"
+      description: "Reference the parent spec ID and GitHub Epic issue number (e.g., SPEC-001 / #1)"
+      placeholder: "SPEC-XXX / #1"
+    validations:
+      required: true
+  - type: input
+    id: companion_skill
+    attributes:
+      label: "Companion Skill"
+      description: "Primary Antigravity skill governing this subsystem"
+      placeholder: "kuroshio-sdk"
+    validations:
+      required: false
+  - type: textarea
+    id: scope
+    attributes:
+      label: "Deliverable & Acceptance Criteria"
+      description: "Exact files, crates, or endpoints to modify and expected behavior"
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: "Verification Command"
+      description: "Command(s) run to prove task completion"
+      render: bash
+    validations:
+      required: true

@@ -86,6 +86,13 @@ pub enum MeshPayload {
     },
     /// Raw binary buffer (e.g. state channel deltas).
     RawBinary(Vec<u8>),
+    /// Deterministic rollback netcode frame snapshot over kuroshio_mesh.
+    RollbackStateFrame {
+        frame_number: u64,
+        state_hash: [u8; 32],
+        input_mask: u32,
+        state_bytes: Vec<u8>,
+    },
 }
 
 /// Represents a single WebRTC DataChannel link between two browser peers.
@@ -262,5 +269,94 @@ impl BrowserMeshTransport {
     /// Drains incoming messages for the active gameplay frame.
     pub fn drain_incoming(&mut self) -> Vec<MeshEnvelope> {
         self.incoming_queue.drain(..).collect()
+    }
+}
+
+/// Authoritative snapshot stored in the bounded rollback ring window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RollbackSnapshot {
+    pub frame_number: u64,
+    pub state_hash: [u8; 32],
+    pub input_mask: u32,
+    pub state_bytes: Vec<u8>,
+}
+
+/// Bridges deterministic GGRS-style rollback snapshots onto `BrowserMeshTransport` peer streams.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RollbackNetcodeMeshBridge {
+    pub max_rollback_frames: usize,
+    pub history: Vec<RollbackSnapshot>,
+}
+
+impl RollbackNetcodeMeshBridge {
+    pub fn new(max_rollback_frames: usize) -> Self {
+        Self {
+            max_rollback_frames: max_rollback_frames.max(1),
+            history: Vec::new(),
+        }
+    }
+
+    pub fn compute_state_hash(frame_number: u64, input_mask: u32, state_bytes: &[u8]) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(frame_number.to_le_bytes());
+        hasher.update(input_mask.to_le_bytes());
+        hasher.update(state_bytes);
+        hasher.finalize().into()
+    }
+
+    pub fn record_local_frame(
+        &mut self,
+        transport: &mut BrowserMeshTransport,
+        frame_number: u64,
+        input_mask: u32,
+        state_bytes: Vec<u8>,
+        timestamp_ms: u64,
+    ) -> MeshEnvelope {
+        let state_hash = Self::compute_state_hash(frame_number, input_mask, &state_bytes);
+        self.history.retain(|s| s.frame_number != frame_number);
+        self.history.push(RollbackSnapshot {
+            frame_number,
+            state_hash,
+            input_mask,
+            state_bytes: state_bytes.clone(),
+        });
+        if self.history.len() > self.max_rollback_frames {
+            let drain_count = self.history.len() - self.max_rollback_frames;
+            self.history.drain(0..drain_count);
+        }
+
+        let envelope = MeshEnvelope {
+            envelope_id: Uuid::new_v4(),
+            sender_peer_id: transport.local_peer_id.clone(),
+            target_peer_id: None,
+            topic: "squad:rollback:v1".to_string(),
+            timestamp_ms,
+            payload: MeshPayload::RollbackStateFrame {
+                frame_number,
+                state_hash,
+                input_mask,
+                state_bytes,
+            },
+        };
+        transport.queue_outgoing(envelope.clone());
+        envelope
+    }
+
+    pub fn verify_or_rollback(
+        &self,
+        frame_number: u64,
+        remote_hash: &[u8; 32],
+    ) -> Result<(), Option<RollbackSnapshot>> {
+        match self
+            .history
+            .iter()
+            .rev()
+            .find(|s| s.frame_number == frame_number)
+        {
+            Some(snap) if &snap.state_hash == remote_hash => Ok(()),
+            Some(snap) => Err(Some(snap.clone())),
+            None => Err(None),
+        }
     }
 }

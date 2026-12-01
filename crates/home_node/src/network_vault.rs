@@ -1,0 +1,641 @@
+//! # Atlantis Network Key Vault & Secret Store (ChaCha20-Poly1305 AEAD)
+//!
+//! Provides encrypted local storage (`cluster_vault.enc.json`, mode 0600) and
+//! cluster-token-authenticated LAN distribution of API keys (Gemini, OpenAI,
+//! Groq, OpenRouter, Cloudflare, etc.) to authorized cluster nodes and services.
+
+use chacha20poly1305::{
+    aead::{Aead, KeyInit},
+    ChaCha20Poly1305, Nonce,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+use tracing::{info, warn};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultKeyEntry {
+    pub provider: String,
+    pub key_name: String,
+    pub masked_value: String,
+    pub description: String,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetKeyRequest {
+    pub provider: String,
+    pub key_name: String,
+    pub api_key: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeyExportBundle {
+    pub node_id: String,
+    pub keys: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncPeerRequest {
+    pub peer_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultSecuritySummary {
+    pub encrypted_at_rest: bool,
+    pub cipher: String,
+    pub cluster_token_protected: bool,
+    pub stored_key_count: usize,
+    pub stored_providers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct PlaintextStore {
+    keys: HashMap<String, (String, VaultKeyEntry)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EncryptedVaultEnvelope {
+    version: u32,
+    cipher: String,
+    nonce_hex: String,
+    ciphertext_hex: String,
+}
+
+pub struct NetworkKeyVault {
+    data_dir: String,
+    enc_file_path: PathBuf,
+    master_key: [u8; 32],
+    cluster_token: String,
+    cache: RwLock<HashMap<String, (String, VaultKeyEntry)>>,
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(hex_str: &str) -> Result<Vec<u8>, String> {
+    let s = hex_str.trim();
+    if s.len() % 2 != 0 {
+        return Err("Odd hex length".to_string());
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let bytes = s.as_bytes();
+    for i in (0..bytes.len()).step_by(2) {
+        let hi = hex_nibble(bytes[i])?;
+        let lo = hex_nibble(bytes[i + 1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Result<u8, String> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(format!("Invalid hex character: {}", b as char)),
+    }
+}
+
+fn set_restrictive_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o600);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+fn mask_secret(secret: &str) -> String {
+    let s = secret.trim();
+    if s.len() <= 8 {
+        return "********".to_string();
+    }
+    format!("{}...{}", &s[0..4], &s[s.len() - 4..])
+}
+
+fn derive_master_key(node_id: &str) -> [u8; 32] {
+    let seed = std::env::var("ATLANTIS_VAULT_MASTER_KEY")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::fs::read_to_string("/etc/machine-id")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "kuroshio-local-enclave".to_string());
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"kuroshio-network-vault-v2:");
+    hasher.update(seed.as_bytes());
+    hasher.update(b":");
+    hasher.update(node_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&digest[..32]);
+    key
+}
+
+fn load_or_init_cluster_token(data_dir: &str) -> String {
+    if let Ok(env_tok) = std::env::var("ATLANTIS_VAULT_TOKEN") {
+        let trimmed = env_tok.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+
+    let token_path = Path::new(data_dir).join(".vault_cluster_token");
+    if token_path.exists() {
+        if let Ok(existing) = std::fs::read_to_string(&token_path) {
+            let trimmed = existing.trim();
+            if !trimmed.is_empty() {
+                set_restrictive_permissions(&token_path);
+                return trimmed.to_string();
+            }
+        }
+    }
+
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let _ = std::fs::create_dir_all(data_dir);
+    if let Err(e) = std::fs::write(&token_path, &token) {
+        warn!(
+            "[NetworkKeyVault] Could not persist cluster token file: {}",
+            e
+        );
+    } else {
+        set_restrictive_permissions(&token_path);
+    }
+    token
+}
+
+/// Validates that a URL targets only loopback or RFC1918 LAN IP ranges (`10.0.0.0/8`,
+/// `192.168.0.0/16`, `172.16.0.0/12`, `127.0.0.1`, `localhost`) so cluster keys cannot
+/// be pushed to public external hosts.
+pub fn is_lan_or_loopback_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+
+    let host_port = rest.split('/').next().unwrap_or("");
+    if host_port.is_empty() || host_port.contains('@') {
+        return false;
+    }
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if host == "localhost" || host == "127.0.0.1" {
+        return true;
+    }
+    if host.starts_with("10.") || host.starts_with("192.168.") {
+        return host.split('.').count() == 4
+            && host.split('.').all(|oct| oct.parse::<u8>().is_ok());
+    }
+    if let Some(after_172) = host.strip_prefix("172.") {
+        let parts: Vec<&str> = after_172.split('.').collect();
+        if parts.len() == 3 && parts.iter().all(|oct| oct.parse::<u8>().is_ok()) {
+            if let Ok(second) = parts[0].parse::<u8>() {
+                return (16..=31).contains(&second);
+            }
+        }
+    }
+    false
+}
+
+impl NetworkKeyVault {
+    pub fn new(data_dir: &str, node_id: &str) -> Self {
+        let _ = std::fs::create_dir_all(data_dir);
+        let enc_file_path = Path::new(data_dir).join("cluster_vault.enc.json");
+        let legacy_file_path = Path::new(data_dir).join("cluster_vault.json");
+        let master_key = derive_master_key(node_id);
+        let cluster_token = load_or_init_cluster_token(data_dir);
+
+        let vault = Self {
+            data_dir: data_dir.to_string(),
+            enc_file_path,
+            master_key,
+            cluster_token,
+            cache: RwLock::new(HashMap::new()),
+        };
+
+        vault.load_or_migrate(&legacy_file_path);
+        vault
+    }
+
+    pub fn data_dir(&self) -> &str {
+        &self.data_dir
+    }
+
+    pub fn cluster_token(&self) -> &str {
+        &self.cluster_token
+    }
+
+    /// Constant-time comparison of candidate cluster token.
+    pub fn verify_cluster_token(&self, candidate: &str) -> bool {
+        let a = self.cluster_token.as_bytes();
+        let b = candidate.trim().as_bytes();
+        if a.is_empty() || a.len() != b.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (x, y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        diff == 0
+    }
+
+    fn load_or_migrate(&self, legacy_file_path: &Path) {
+        if self.enc_file_path.exists() {
+            if let Ok(bytes) = std::fs::read(&self.enc_file_path) {
+                match serde_json::from_slice::<EncryptedVaultEnvelope>(&bytes) {
+                    Ok(env) => match self.decrypt_envelope(&env) {
+                        Ok(store) => {
+                            let mut cache = self.cache.write().unwrap();
+                            *cache = store
+                                .keys
+                                .into_iter()
+                                .filter(|(k, (raw, _))| {
+                                    !k.trim().is_empty() && !raw.trim().is_empty()
+                                })
+                                .collect();
+                            info!(
+                                "[NetworkKeyVault] Loaded {} ChaCha20-Poly1305 encrypted keys from {:?}",
+                                cache.len(),
+                                self.enc_file_path
+                            );
+                            if legacy_file_path.exists() {
+                                let _ = std::fs::remove_file(legacy_file_path);
+                            }
+                            return;
+                        }
+                        Err(e) => {
+                            warn!(
+                                "[NetworkKeyVault] Failed decrypting {:?}: {}",
+                                self.enc_file_path, e
+                            );
+                        }
+                    },
+                    Err(e) => {
+                        warn!("[NetworkKeyVault] Invalid encrypted vault envelope: {}", e);
+                    }
+                }
+            }
+        }
+
+        if legacy_file_path.exists() {
+            if let Ok(bytes) = std::fs::read(legacy_file_path) {
+                if let Ok(store) = serde_json::from_slice::<PlaintextStore>(&bytes) {
+                    let filtered: HashMap<String, (String, VaultKeyEntry)> = store
+                        .keys
+                        .into_iter()
+                        .filter(|(k, (raw, _))| !k.trim().is_empty() && !raw.trim().is_empty())
+                        .collect();
+                    let count = filtered.len();
+                    {
+                        let mut cache = self.cache.write().unwrap();
+                        *cache = filtered;
+                    }
+                    if let Err(e) = self.persist_encrypted() {
+                        warn!("[NetworkKeyVault] Failed migrating legacy vault: {}", e);
+                    } else {
+                        let _ = std::fs::remove_file(legacy_file_path);
+                        info!(
+                            "[NetworkKeyVault] Migrated {} legacy keys into encrypted {:?}",
+                            count, self.enc_file_path
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+
+        // Ensure an initialized encrypted vault exists at rest
+        if !self.enc_file_path.exists() {
+            let _ = self.persist_encrypted();
+        }
+    }
+
+    fn decrypt_envelope(&self, env: &EncryptedVaultEnvelope) -> Result<PlaintextStore, String> {
+        let nonce_bytes = hex_decode(&env.nonce_hex)?;
+        if nonce_bytes.len() != 12 {
+            return Err("Invalid nonce length".to_string());
+        }
+        let ciphertext = hex_decode(&env.ciphertext_hex)?;
+        let cipher = ChaCha20Poly1305::new_from_slice(&self.master_key)
+            .map_err(|e| format!("Cipher init error: {}", e))?;
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let plaintext = cipher
+            .decrypt(nonce, ciphertext.as_ref())
+            .map_err(|_| "AEAD decryption authentication failed".to_string())?;
+        serde_json::from_slice::<PlaintextStore>(&plaintext).map_err(|e| e.to_string())
+    }
+
+    fn persist_encrypted(&self) -> Result<(), String> {
+        let snapshot = {
+            let cache = self.cache.read().unwrap();
+            PlaintextStore {
+                keys: cache.clone(),
+            }
+        };
+        let plaintext = serde_json::to_vec(&snapshot).map_err(|e| e.to_string())?;
+
+        let mut nonce_bytes = [0u8; 12];
+        let uuid_bytes = Uuid::new_v4();
+        nonce_bytes.copy_from_slice(&uuid_bytes.as_bytes()[..12]);
+
+        let cipher = ChaCha20Poly1305::new_from_slice(&self.master_key)
+            .map_err(|e| format!("Cipher init error: {}", e))?;
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let ciphertext = cipher
+            .encrypt(nonce, plaintext.as_ref())
+            .map_err(|_| "AEAD encryption error".to_string())?;
+
+        let env = EncryptedVaultEnvelope {
+            version: 2,
+            cipher: "ChaCha20-Poly1305".to_string(),
+            nonce_hex: hex_encode(&nonce_bytes),
+            ciphertext_hex: hex_encode(&ciphertext),
+        };
+        let bytes = serde_json::to_vec_pretty(&env).map_err(|e| e.to_string())?;
+        std::fs::write(&self.enc_file_path, bytes).map_err(|e| e.to_string())?;
+        set_restrictive_permissions(&self.enc_file_path);
+        Ok(())
+    }
+
+    pub fn set_key(&self, req: SetKeyRequest) -> Result<VaultKeyEntry, String> {
+        let key_name = req.key_name.trim().to_string();
+        let api_key = req.api_key.trim().to_string();
+        let provider = req.provider.trim().to_ascii_lowercase();
+
+        if key_name.is_empty() || api_key.is_empty() {
+            return Err("key_name and api_key must be non-empty".to_string());
+        }
+        let provider_eff = if provider.is_empty() {
+            "custom".to_string()
+        } else {
+            provider
+        };
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        let masked = mask_secret(&api_key);
+        let desc = req
+            .description
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| format!("Cluster {} key", provider_eff));
+
+        let entry = VaultKeyEntry {
+            key_name: key_name.clone(),
+            provider: provider_eff,
+            masked_value: masked,
+            description: desc,
+            updated_at: now,
+        };
+
+        {
+            let mut cache = self.cache.write().unwrap();
+            cache.insert(key_name, (api_key, entry.clone()));
+        }
+        self.persist_encrypted()?;
+        Ok(entry)
+    }
+
+    pub fn delete_key(&self, key_name: &str) -> Result<bool, String> {
+        let trimmed = key_name.trim();
+        if trimmed.is_empty() {
+            return Err("key_name must be non-empty".to_string());
+        }
+        let removed = {
+            let mut cache = self.cache.write().unwrap();
+            cache.remove(trimmed).is_some()
+        };
+        if removed {
+            self.persist_encrypted()?;
+        }
+        Ok(removed)
+    }
+
+    pub fn list_masked(&self) -> Vec<VaultKeyEntry> {
+        let cache = self.cache.read().unwrap();
+        let mut entries: Vec<VaultKeyEntry> =
+            cache.values().map(|(_, entry)| entry.clone()).collect();
+        entries.sort_by(|a, b| a.key_name.cmp(&b.key_name));
+        entries
+    }
+
+    pub fn get_key(&self, key_name: &str) -> Option<String> {
+        let cache = self.cache.read().unwrap();
+        cache
+            .get(key_name.trim())
+            .map(|(raw, _)| raw.clone())
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    pub fn export_cluster_bundle(&self, node_id: &str) -> KeyExportBundle {
+        let cache = self.cache.read().unwrap();
+        let mut keys = HashMap::new();
+        for (name, (raw, _)) in cache.iter() {
+            if !name.trim().is_empty() && !raw.trim().is_empty() {
+                keys.insert(name.clone(), raw.clone());
+            }
+        }
+        KeyExportBundle {
+            node_id: node_id.to_string(),
+            keys,
+        }
+    }
+
+    pub fn import_cluster_bundle(&self, bundle: KeyExportBundle) -> Result<usize, String> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut imported = 0usize;
+        {
+            let mut cache = self.cache.write().unwrap();
+            for (name, raw) in bundle.keys {
+                let k = name.trim().to_string();
+                let v = raw.trim().to_string();
+                if k.is_empty() || v.is_empty() {
+                    continue;
+                }
+                let provider = if k.starts_with("GEMINI") {
+                    "gemini"
+                } else if k.starts_with("OPENAI") {
+                    "openai"
+                } else if k.starts_with("XAI") {
+                    "xai"
+                } else if k.starts_with("GROQ") {
+                    "groq"
+                } else if k.starts_with("OPENROUTER") {
+                    "openrouter"
+                } else if k.starts_with("CLOUDFLARE") {
+                    "cloudflare"
+                } else {
+                    "synced"
+                }
+                .to_string();
+                let entry = VaultKeyEntry {
+                    key_name: k.clone(),
+                    provider,
+                    masked_value: mask_secret(&v),
+                    description: format!("Synced from peer {}", bundle.node_id),
+                    updated_at: now,
+                };
+                cache.insert(k, (v, entry));
+                imported += 1;
+            }
+        }
+        if imported > 0 {
+            self.persist_encrypted()?;
+        }
+        Ok(imported)
+    }
+
+    pub fn vault_security_summary(&self) -> VaultSecuritySummary {
+        let cache = self.cache.read().unwrap();
+        let mut providers: Vec<String> = cache.values().map(|(_, e)| e.provider.clone()).collect();
+        providers.sort();
+        providers.dedup();
+        VaultSecuritySummary {
+            encrypted_at_rest: true,
+            cipher: "ChaCha20-Poly1305".to_string(),
+            cluster_token_protected: !self.cluster_token.is_empty(),
+            stored_key_count: cache.len(),
+            stored_providers: providers,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("atlantis_vault_test_{}_{}", name, Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_vault_chacha20_roundtrip_and_disk_encryption() {
+        let dir = temp_dir("enc_roundtrip");
+        let dir_str = dir.to_string_lossy().to_string();
+        let secret = "AIzaSySecretKeyNeverPlaintextOnDisk9876";
+
+        {
+            let vault = NetworkKeyVault::new(&dir_str, "test-node-1");
+            let entry = vault
+                .set_key(SetKeyRequest {
+                    provider: "gemini".to_string(),
+                    key_name: "GEMINI_API_KEY".to_string(),
+                    api_key: secret.to_string(),
+                    description: Some("Test Gemini 4 key".to_string()),
+                })
+                .expect("should encrypt and store key");
+
+            assert_eq!(entry.masked_value, "AIza...9876");
+            assert_eq!(vault.get_key("GEMINI_API_KEY").as_deref(), Some(secret));
+        }
+
+        // Verify raw secret is NOT in plaintext on disk
+        let enc_path = dir.join("cluster_vault.enc.json");
+        let on_disk = std::fs::read_to_string(&enc_path).expect("encrypted vault file must exist");
+        assert!(on_disk.contains("ChaCha20-Poly1305"));
+        assert!(
+            !on_disk.contains(secret),
+            "raw secret must never be stored in plaintext"
+        );
+
+        // Reload from disk and verify decryption
+        let reloaded = NetworkKeyVault::new(&dir_str, "test-node-1");
+        assert_eq!(reloaded.get_key("GEMINI_API_KEY").as_deref(), Some(secret));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_vault_rejects_empty_key_and_supports_delete() {
+        let dir = temp_dir("empty_delete");
+        let dir_str = dir.to_string_lossy().to_string();
+        let vault = NetworkKeyVault::new(&dir_str, "test-node-2");
+
+        let err = vault
+            .set_key(SetKeyRequest {
+                provider: "gemini".to_string(),
+                key_name: "GEMINI_API_KEY".to_string(),
+                api_key: "   ".to_string(),
+                description: None,
+            })
+            .expect_err("empty api_key must be rejected");
+        assert!(err.contains("non-empty"));
+
+        vault
+            .set_key(SetKeyRequest {
+                provider: "openai".to_string(),
+                key_name: "OPENAI_API_KEY".to_string(),
+                api_key: "sk-proj-test-1234567890".to_string(),
+                description: None,
+            })
+            .unwrap();
+        assert_eq!(vault.list_masked().len(), 1);
+        assert!(vault.delete_key("OPENAI_API_KEY").unwrap());
+        assert!(!vault.delete_key("OPENAI_API_KEY").unwrap());
+        assert_eq!(vault.list_masked().len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_vault_cluster_token_verification_and_lan_url_guard() {
+        let dir = temp_dir("token_lan");
+        let dir_str = dir.to_string_lossy().to_string();
+        let vault = NetworkKeyVault::new(&dir_str, "test-node-3");
+
+        let tok = vault.cluster_token().to_string();
+        assert!(!tok.is_empty());
+        assert!(vault.verify_cluster_token(&tok));
+        assert!(!vault.verify_cluster_token("wrong-token"));
+
+        assert!(is_lan_or_loopback_url("http://127.0.0.1:8081"));
+        assert!(is_lan_or_loopback_url("http://localhost:8081"));
+        assert!(is_lan_or_loopback_url("http://10.0.0.58:8081"));
+        assert!(is_lan_or_loopback_url("http://192.168.1.42:8081"));
+        assert!(is_lan_or_loopback_url("http://172.16.0.10:8081"));
+        assert!(!is_lan_or_loopback_url("http://172.32.0.10:8081"));
+        assert!(!is_lan_or_loopback_url("https://evil.example.com"));
+        assert!(!is_lan_or_loopback_url("ftp://10.0.0.58"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -193,6 +193,18 @@ impl RevolverChamber {
         self.total_successful_calls += 1;
     }
 
+    /// Reverses a speculative firing when the upstream chamber failed or lacked credentials.
+    pub fn unrecord_failed_fire(&mut self) {
+        self.current_minute_requests = self.current_minute_requests.saturating_sub(1);
+        self.current_day_requests = self.current_day_requests.saturating_sub(1);
+        self.total_successful_calls = self.total_successful_calls.saturating_sub(1);
+        if self.status == ChamberStatus::QuotaExhausted
+            && (self.rate_limit_rpd == 0 || self.current_day_requests < self.rate_limit_rpd)
+        {
+            self.status = ChamberStatus::Ready;
+        }
+    }
+
     /// Trip rate limit (e.g., HTTP 429 received from provider).
     pub fn trip_rate_limit(&mut self, now_secs: u64, cooldown_secs: u64) {
         self.status = ChamberStatus::RateLimited;
@@ -258,6 +270,24 @@ impl Default for AiModelRevolver {
                 10000,
             ),
             RevolverChamber::new(
+                "nvidia_nim",
+                "NVIDIA NIM (Build)",
+                "nvidia/nemotron-3.5-lightning-30b-a3b",
+                "https://integrate.api.nvidia.com/v1/chat/completions",
+                Some("NVIDIA_API_KEY"),
+                40,
+                2000,
+            ),
+            RevolverChamber::new(
+                "hf_router",
+                "Hugging Face Inference Router",
+                "meta-llama/Llama-3.3-70B-Instruct:cheapest",
+                "https://router.huggingface.co/v1/chat/completions",
+                Some("HF_TOKEN"),
+                20,
+                500,
+            ),
+            RevolverChamber::new(
                 "ollama_local",
                 "Local Ollama (LAN)",
                 "qwen2.5:7b",
@@ -270,9 +300,9 @@ impl Default for AiModelRevolver {
 
         let gemini_fallback = RevolverChamber::new(
             "gemini_free_tier",
-            "Google Gemini (Free Tier)",
-            "gemini-2.5-flash",
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+            "Google Gemini 4 (Interactions API v1)",
+            "gemini-4-hydrogen",
+            "https://generativelanguage.googleapis.com/v1/interactions",
             Some("GEMINI_API_KEY"),
             15,   // 15 RPM free tier
             1500, // 1500 RPD free tier
@@ -360,6 +390,19 @@ impl AiModelRevolver {
         } else if self.gemini_fallback.slot_id == slot_id {
             self.gemini_fallback
                 .trip_rate_limit(now_secs, cooldown_secs);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Rolls back the speculative request count for a chamber whose invocation failed.
+    pub fn rollback_chamber_fire(&mut self, slot_id: &str) -> bool {
+        if let Some(c) = self.chambers.iter_mut().find(|c| c.slot_id == slot_id) {
+            c.unrecord_failed_fire();
+            true
+        } else if self.gemini_fallback.slot_id == slot_id {
+            self.gemini_fallback.unrecord_failed_fire();
             true
         } else {
             false
@@ -610,8 +653,10 @@ mod tests {
         let mut revolver = AiModelRevolver::default();
         let now_secs = 100_000;
 
-        // Verify loaded chambers
-        assert_eq!(revolver.chambers.len(), 5);
+        // Verify loaded chambers (including NVIDIA NIM and HF Inference Router)
+        assert_eq!(revolver.chambers.len(), 7);
+        assert!(revolver.chambers.iter().any(|c| c.slot_id == "nvidia_nim"));
+        assert!(revolver.chambers.iter().any(|c| c.slot_id == "hf_router"));
 
         // Turn 1: Fires chamber 0 (groq_llama70b)
         let fire1 = revolver.spin_and_fire(now_secs);
@@ -637,9 +682,27 @@ mod tests {
         let fire_fallback = revolver.spin_and_fire(now_secs);
         assert!(fire_fallback.is_gemini_fallback);
         assert_eq!(fire_fallback.chamber.slot_id, "gemini_free_tier");
-        assert_eq!(fire_fallback.chamber.model_name, "gemini-2.5-flash");
+        assert_eq!(fire_fallback.chamber.model_name, "gemini-4-hydrogen");
         assert!(fire_fallback
             .message
             .contains("defaulted to Google Gemini Free Tier"));
+    }
+
+    #[test]
+    fn test_revolver_rollback_and_trip_preserves_rpd() {
+        let mut revolver = AiModelRevolver::default();
+        let now_secs = 200_000;
+
+        let fire = revolver.spin_and_fire(now_secs);
+        let slot = fire.chamber.slot_id.clone();
+        assert_eq!(slot, "groq_llama70b");
+        assert_eq!(revolver.chambers[0].current_day_requests, 1);
+
+        assert!(revolver.rollback_chamber_fire(&slot));
+        assert!(revolver.trip_chamber(&slot, now_secs, 300));
+        assert_eq!(revolver.chambers[0].current_day_requests, 0);
+        assert_eq!(revolver.chambers[0].current_minute_requests, 0);
+        assert_eq!(revolver.chambers[0].total_successful_calls, 0);
+        assert_eq!(revolver.chambers[0].status, ChamberStatus::RateLimited);
     }
 }

@@ -1,0 +1,75 @@
+[package]
+name = "atlantis_pi_services"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Pure Rust Raspberry Pi & Edge Services: Siren Radio (8082), AI Revolver (8084), Cinema Media (8085), Codex Studio (5050), and Social Broadcaster"
+
+[dependencies]
+atlantis_protocol = { path = "../atlantis_protocol" }
+ai_gate = { path = "../ai_gate" }
+solana_programs = { path = "../solana_programs" }
+sha2.workspace = true
+chacha20poly1305.workspace = true
+ed25519-dalek.workspace = true
+tokio = { workspace = true, features = ["full"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+axum = { version = "0.7", features = ["ws"] }
+tower-http = { version = "0.5", features = ["cors", "trace", "fs"] }
+tracing.workspace = true
+tracing-subscriber = "0.3"
+thiserror.workspace = true
+uuid.workspace = true
+futures-util = "0.3"
+ash = "0.38"
+naga = { version = "30.0.1", features = ["wgsl-in", "spv-out"] }
+bytemuck = { version = "1.18", features = ["derive"] }
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[[bin]]
+name = "kuroshio_pi_link"
+path = "src/kuroshio_pi_link.rs"
+
+[[bin]]
+name = "siren_radio_broadcaster"
+path = "src/radio_broadcaster.rs"
+
+[[bin]]
+name = "ai_revolver_gateway"
+path = "src/ai_revolver.rs"
+
+[[bin]]
+name = "cinema_media_service"
+path = "src/media_service.rs"
+
+[[bin]]
+name = "codex_studio"
+path = "src/codex_studio.rs"
+
+[[bin]]
+name = "social_broadcaster"
+path = "src/social_broadcaster.rs"
+
+[[bin]]
+name = "kuroshio_pack"
+path = "src/kuroshio_pack.rs"
+
+[[bin]]
+name = "ash_compute_daemon"
+path = "src/ash_compute_daemon.rs"
+
+[[bin]]
+name = "charter_cyan"
+path = "src/charter_cyan.rs"
+
+[[bin]]
+name = "atlantis_sonar"
+path = "src/atlantis_sonar.rs"
+
+[[bin]]
+name = "charter_tick_feeder"
+path = "src/charter_tick_feeder.rs"

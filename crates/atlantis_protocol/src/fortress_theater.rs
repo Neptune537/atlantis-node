@@ -21,6 +21,8 @@ pub enum FortressRoomType {
     ChamberOfReflection,
     /// Team Office & Command Sanctum for daemon collaboration in Nautilus (Team 7 Cornerstone daemons).
     TeamOfficeSanctum,
+    /// Lemuria Studio 3D Virtual Level Editor & Holodeck Workshop Room inside HeavenlyBound Home Node.
+    LemuriaStudioWorkshop,
 }
 
 /// Physical acoustic properties of a room within the Club Fortress,
@@ -177,11 +179,28 @@ impl ClubFortressAnchor {
             required_control_permission: "TEAM_7_DAEMON".to_string(),
         };
 
+        let studio_room = FortressRoom {
+            room_id: "room_lemuria_studio".to_string(),
+            name: "Lemuria Studio 3D Virtual Level Workshop".to_string(),
+            room_type: FortressRoomType::LemuriaStudioWorkshop,
+            local_offset_m: [18.0, -12.0, 4.0],
+            dimensions_m: [22.0, 22.0, 6.0],
+            acoustics: RoomAcousticProfile {
+                volume_m3: 2904.0,
+                surface_area_m2: 1496.0,
+                absorption_coefficient: 0.32,
+                distance_rolloff: 1.0,
+                max_audible_radius_m: 60.0,
+            },
+            required_control_permission: "STUDIO_ARCHITECT".to_string(),
+        };
+
         self.rooms
             .insert(theater_room.room_id.clone(), theater_room);
         self.rooms
             .insert(council_room.room_id.clone(), council_room);
         self.rooms.insert(team_office.room_id.clone(), team_office);
+        self.rooms.insert(studio_room.room_id.clone(), studio_room);
         self
     }
 

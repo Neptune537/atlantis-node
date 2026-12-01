@@ -1,0 +1,62 @@
+name: "Spec Sheet Epic"
+description: "Track implementation progress for a versioned Kuroshio / Atlantis / Lemuria / Baton specification sheet"
+title: "[SPEC-XXX] "
+labels: ["spec-epic", "kuroshio-v2"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This Epic Issue tracks a canonical Markdown specification in `specs/SPEC-*.md` and its 1:1 paired Antigravity companion skill(s).
+  - type: input
+    id: spec_id
+    attributes:
+      label: "Spec ID"
+      description: "Canonical spec identifier (e.g., SPEC-001)"
+      placeholder: "SPEC-XXX"
+    validations:
+      required: true
+  - type: input
+    id: companion_skills
+    attributes:
+      label: "Companion Antigravity Skill(s)"
+      description: "Comma-separated skill names under plugins/kuroshio-platform/skills/"
+      placeholder: "kuroshio-sdk, lemuria-studio-baker"
+    validations:
+      required: true
+  - type: textarea
+    id: invariants
+    attributes:
+      label: "System Invariants Verified"
+      description: "List relevant invariants from kuroshio-core.md (e.g., 1.1 WGS84 ECEF, 1.2 Privacy Fog, 1.13 Pure Rust)"
+      value: |
+        - [ ] Coordinates anchored to `f64` WGS84 ECEF (where applicable)
+        - [ ] Privacy / Vault policy enforced (`LocationDisclosurePolicy` / ChaCha20-Poly1305)
+        - [ ] Pure Rust / Zero-GC Goose / WASM compatibility maintained
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: "Architecture Summary"
+      description: "Executive overview, affected crates/modules, and link to the Markdown spec file"
+    validations:
+      required: true
+  - type: textarea
+    id: checklist
+    attributes:
+      label: "Implementation & Progress Checklist"
+      description: "Markdown task list synchronized with the spec sheet"
+      value: |
+        - [ ] Phase 1: Core foundations
+        - [ ] Phase 2: Integration & automated tests
+        - [ ] Phase 3: Verification & companion skill update
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: "Verification & Audit Commands"
+      description: "Exact build, test, and health commands required before closing this Epic"
+      render: bash
+    validations:
+      required: true
