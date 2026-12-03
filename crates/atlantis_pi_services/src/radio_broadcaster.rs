@@ -277,40 +277,6 @@ fn format_track_label(path: &Path) -> String {
         .to_string()
 }
 
-pub fn generate_solfeggio_wav(freq_hz: f32, duration_secs: u32) -> Vec<u8> {
-    let sample_rate: u32 = 44100;
-    let channels: u16 = 1;
-    let bits_per_sample: u16 = 16;
-    let num_samples = (sample_rate * duration_secs) as usize;
-    let data_len = (num_samples * (bits_per_sample as usize / 8)) as u32;
-    let byte_rate = sample_rate * (channels as u32) * (bits_per_sample as u32 / 8);
-    let block_align = channels * (bits_per_sample / 8);
-    let riff_size = 36 + data_len;
-
-    let mut out = Vec::with_capacity(44 + data_len as usize);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&riff_size.to_le_bytes());
-    out.extend_from_slice(b"WAVE");
-    out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&channels.to_le_bytes());
-    out.extend_from_slice(&sample_rate.to_le_bytes());
-    out.extend_from_slice(&byte_rate.to_le_bytes());
-    out.extend_from_slice(&block_align.to_le_bytes());
-    out.extend_from_slice(&bits_per_sample.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_len.to_le_bytes());
-
-    for i in 0..num_samples {
-        let t = i as f32 / sample_rate as f32;
-        let sample = (t * freq_hz * 2.0 * std::f32::consts::PI).sin();
-        let val = (sample * 8000.0) as i16;
-        out.extend_from_slice(&val.to_le_bytes());
-    }
-    out
-}
-
 fn now_unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -340,18 +306,11 @@ async fn run_broadcaster(state: Arc<RadioState>) {
         if tracks.is_empty() {
             {
                 let mut meta = state.meta.write().await;
-                meta.current_track = "solfeggio-carrier.wav".to_string();
+                meta.current_track = "awaiting-music-catalog".to_string();
                 meta.playlist.clear();
-                meta.bitrate_bps = 705_600;
+                meta.bitrate_bps = DEFAULT_BITRATE_BPS;
             }
-            let freq = SirenDaughter::current_utc().frequency_hz();
-            let wav = generate_solfeggio_wav(freq, 5);
-            let mut ticker = tokio::time::interval(Duration::from_millis(46));
-            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            for chunk in wav.chunks(CHUNK_BYTES) {
-                ticker.tick().await;
-                push_chunk(&state, Bytes::copy_from_slice(chunk)).await;
-            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
             continue;
         }
 

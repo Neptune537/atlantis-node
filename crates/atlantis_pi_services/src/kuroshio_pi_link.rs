@@ -97,7 +97,65 @@ pub struct TetheringState {
     pub acting_as_gateway: bool,
     pub local_ip: String,
     pub default_gateway: String,
+    pub primary_wan_gateway: String,
+    pub secondary_router_gateway: String,
+    pub eth0_carrier: bool,
+    pub wlan0_carrier: bool,
+    pub wlan0_rssi_dbm: i32,
+    pub repeater_mode: String,
+    pub loose_cord_failover_active: bool,
     pub last_checked_unix: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AtlantisRouterNode {
+    pub did: String,
+    pub node_id: String,
+    pub model: String,
+    pub firmware: String,
+    pub lan_ip: String,
+    pub lan_mac: String,
+    pub wan_ip: String,
+    pub wan_mac: String,
+    pub anchor_node: String,
+    pub eth0_reachable: bool,
+    pub wan_reachable: bool,
+    pub relay_reachable: bool,
+    pub eth0_rtt_ms: f64,
+    pub wan_rtt_ms: f64,
+    pub active_path: String,
+    pub loose_cord_failover_active: bool,
+    pub subnet_192_neighbors: Vec<String>,
+    pub sector_geohash: String,
+    pub ecef_anchor: [f64; 3],
+    pub last_checked_unix: u64,
+}
+
+impl Default for AtlantisRouterNode {
+    fn default() -> Self {
+        Self {
+            did: "did:atlantis:tenda-ac19".into(),
+            node_id: "tenda_ac19".into(),
+            model: "Tenda AC19 (Realtek RTL8197F MIPS 1GHz AC2100)".into(),
+            firmware: "ac19_V2.0.0.0(6424)_cn".into(),
+            lan_ip: "192.168.0.1".into(),
+            lan_mac: "04:95:E6:55:0C:70".into(),
+            wan_ip: "10.0.0.43".into(),
+            wan_mac: "04:95:E6:55:0C:79".into(),
+            anchor_node: "sebastian".into(),
+            eth0_reachable: false,
+            wan_reachable: false,
+            relay_reachable: false,
+            eth0_rtt_ms: 999.0,
+            wan_rtt_ms: 999.0,
+            active_path: "PROBING".into(),
+            loose_cord_failover_active: false,
+            subnet_192_neighbors: Vec::new(),
+            sector_geohash: "9vk1".into(),
+            ecef_anchor: [-741782.4, -5462198.1, 3198014.6],
+            last_checked_unix: 0,
+        }
+    }
 }
 
 pub struct AppState {
@@ -109,6 +167,7 @@ pub struct AppState {
     pub dtn_outbox: RwLock<VecDeque<DtnMessage>>,
     pub dtn_inbox: RwLock<VecDeque<DirectivePayload>>,
     pub tethering: RwLock<TetheringState>,
+    pub router_node: RwLock<AtlantisRouterNode>,
     pub cluster_key: [u8; 32],
     pub dtn_store_path: PathBuf,
 }
@@ -141,8 +200,16 @@ impl AppState {
                 acting_as_gateway: false,
                 local_ip: "127.0.0.1".into(),
                 default_gateway: "".into(),
+                primary_wan_gateway: "10.0.0.1".into(),
+                secondary_router_gateway: "192.168.0.1".into(),
+                eth0_carrier: false,
+                wlan0_carrier: false,
+                wlan0_rssi_dbm: -99,
+                repeater_mode: "INITIALIZING".into(),
+                loose_cord_failover_active: false,
                 last_checked_unix: 0,
             }),
+            router_node: RwLock::new(AtlantisRouterNode::default()),
             cluster_key,
             dtn_store_path,
         }
@@ -401,33 +468,172 @@ pub mod linux_rfcomm {
 }
 
 // -----------------------------------------------------------------------------
-// Environmental Probing & Autonomous Tethering
+// Environmental Probing, Router Node & Autonomous Tethering
 // -----------------------------------------------------------------------------
 
+fn read_carrier(iface: &str) -> bool {
+    std::fs::read_to_string(format!("/sys/class/net/{}/carrier", iface))
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false)
+}
+
+fn read_wlan0_rssi() -> i32 {
+    if let Ok(text) = std::fs::read_to_string("/proc/net/wireless") {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("wlan0:") {
+                let cols: Vec<&str> = trimmed.split_whitespace().collect();
+                if let Some(level_str) = cols.get(3) {
+                    if let Ok(val) = level_str.trim_end_matches('.').parse::<f64>() {
+                        return val as i32;
+                    }
+                }
+            }
+        }
+    }
+    -99
+}
+
+fn read_192_arp_neighbors() -> Vec<String> {
+    let mut neighbors = Vec::new();
+    if let Ok(text) = std::fs::read_to_string("/proc/net/arp") {
+        for line in text.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 4 {
+                let ip = cols[0];
+                let flags = cols[2];
+                let mac = cols[3];
+                if ip.starts_with("192.168.0.")
+                    && flags != "0x0"
+                    && mac != "00:00:00:00:00:00"
+                {
+                    neighbors.push(format!("{ip} ({mac})"));
+                }
+            }
+        }
+    }
+    neighbors.sort();
+    neighbors
+}
+
+pub fn select_router_path(
+    eth0_ok: bool,
+    wan_ok: bool,
+    relay_ok: bool,
+    is_anchor: bool,
+) -> (&'static str, bool) {
+    if eth0_ok {
+        ("ETH0_DIRECT_192_168_0_1", false)
+    } else if wan_ok {
+        ("WLAN0_WISP_10_0_0_43", is_anchor)
+    } else if relay_ok {
+        ("PI_REPEATER_RELAY_60", is_anchor)
+    } else {
+        ("OFFLINE", is_anchor)
+    }
+}
+
+fn extract_route_token(text: &str, key: &str) -> Option<String> {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    for pair in tokens.windows(2) {
+        if pair[0] == key {
+            return Some(pair[1].to_string());
+        }
+    }
+    None
+}
+
+async fn http_get_json_simple(host: &str, port: u16, path: &str, timeout_ms: u64) -> Option<serde_json::Value> {
+    let addr = format!("{}:{}", host, port);
+    let mut stream = tokio::time::timeout(
+        Duration::from_millis(timeout_ms),
+        TcpStream::connect(&addr),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        path, addr
+    );
+    tokio::time::timeout(Duration::from_millis(timeout_ms), stream.write_all(req.as_bytes()))
+        .await
+        .ok()?
+        .ok()?;
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_millis(timeout_ms), stream.read_to_end(&mut buf)).await;
+    let sep = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+    serde_json::from_slice(&buf[sep + 4..]).ok()
+}
+
 pub async fn probe_network_environment(state: &Arc<AppState>) {
-    // 1. Check WAN route and gateway
-    let route_output = tokio::process::Command::new("ip")
+    let eth0_carrier = read_carrier("eth0");
+    let wlan0_carrier = read_carrier("wlan0");
+    let wlan0_rssi_dbm = read_wlan0_rssi();
+
+    // 1. Check WAN route & prefer 10.0.0.1 over 192.168.0.1 for primary cluster/WAN egress
+    let route_10_out = tokio::process::Command::new("ip")
+        .args(&["route", "get", "10.0.0.1"])
+        .output()
+        .await;
+    let route_wan_out = tokio::process::Command::new("ip")
         .args(&["route", "get", "1.1.1.1"])
+        .output()
+        .await;
+    let default_routes_out = tokio::process::Command::new("ip")
+        .args(&["-o", "-4", "route", "show", "default"])
         .output()
         .await;
 
     let mut is_wan_available = false;
     let mut default_gw = String::new();
     let mut local_ip = state.self_lan_ip.clone();
+    let mut secondary_router_gateway = String::new();
+    let mut has_10_default = false;
 
-    if let Ok(out) = route_output {
+    if let Ok(out) = default_routes_out {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
-            // e.g. "1.1.1.1 via 10.0.0.1 dev wlan0 src 10.0.0.60 uid 1000"
-            for token_window in text.split_whitespace().collect::<Vec<_>>().windows(2) {
-                if token_window[0] == "via" {
-                    default_gw = token_window[1].to_string();
-                } else if token_window[0] == "src" {
-                    local_ip = token_window[1].to_string();
+            for line in text.lines() {
+                if line.contains("via 10.0.0.1 ") {
+                    has_10_default = true;
                 }
+                if line.contains("via 192.168.0.1 ") {
+                    secondary_router_gateway = "192.168.0.1".into();
+                }
+            }
+        }
+    }
+
+    if let Ok(out) = route_wan_out {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(via) = extract_route_token(&text, "via") {
+                default_gw = via;
+            }
+            if let Some(src) = extract_route_token(&text, "src") {
+                local_ip = src;
             }
             is_wan_available = true;
         }
+    }
+
+    if has_10_default {
+        if let Ok(out) = route_10_out {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(src) = extract_route_token(&text, "src") {
+                    if src.starts_with("10.0.0.") {
+                        local_ip = src;
+                        default_gw = "10.0.0.1".into();
+                    }
+                }
+            }
+        }
+    }
+
+    if secondary_router_gateway.is_empty() && eth0_carrier && state.self_node_id == "sebastian" {
+        secondary_router_gateway = "192.168.0.1".into();
     }
 
     // 2. Check if primary home server is reachable (:8081 or :8899)
@@ -439,10 +645,30 @@ pub async fn probe_network_environment(state: &Arc<AppState>) {
     .map(|res| res.is_ok())
     .unwrap_or(false);
 
-    // 3. Determine if this node should act as an autonomous gateway
-    // If this node has WAN internet, but the primary home node is unreachable (or this node IS the primary node),
-    // this node acts as a gateway tether for peer nodes.
     let acting_as_gateway = is_wan_available && (!home_reachable || state.self_node_id == "ursula");
+    let (repeater_mode, loose_cord_failover_active) = match state.self_node_id.as_str() {
+        "sebastian" => {
+            if wlan0_carrier && eth0_carrier {
+                ("WLAN0_TO_ETH0_BRIDGE_READY".to_string(), false)
+            } else if wlan0_carrier {
+                ("WLAN0_FAILOVER_ONLY".to_string(), true)
+            } else {
+                ("ETH0_ONLY".to_string(), false)
+            }
+        }
+        "triton" => {
+            if eth0_carrier && wlan0_carrier {
+                ("ETH0_TO_WLAN0_AP".to_string(), false)
+            } else if eth0_carrier {
+                ("ETH0_STANDBY_WIFI_STAGED".to_string(), false)
+            } else if wlan0_carrier {
+                ("WLAN0_FAILOVER".to_string(), true)
+            } else {
+                ("OFFLINE".to_string(), true)
+            }
+        }
+        _ => ("CLUSTER_GATEWAY_HOST".to_string(), false),
+    };
 
     {
         let mut t = state.tethering.write().await;
@@ -450,7 +676,18 @@ pub async fn probe_network_environment(state: &Arc<AppState>) {
         t.is_home_node_reachable = home_reachable;
         t.acting_as_gateway = acting_as_gateway;
         t.local_ip = local_ip;
-        t.default_gateway = default_gw;
+        t.default_gateway = default_gw.clone();
+        t.primary_wan_gateway = if has_10_default || default_gw == "10.0.0.1" {
+            "10.0.0.1".into()
+        } else {
+            default_gw
+        };
+        t.secondary_router_gateway = secondary_router_gateway;
+        t.eth0_carrier = eth0_carrier;
+        t.wlan0_carrier = wlan0_carrier;
+        t.wlan0_rssi_dbm = wlan0_rssi_dbm;
+        t.repeater_mode = repeater_mode;
+        t.loose_cord_failover_active = loose_cord_failover_active;
         t.last_checked_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -458,7 +695,118 @@ pub async fn probe_network_environment(state: &Arc<AppState>) {
     }
 }
 
+pub async fn probe_tenda_router_node(state: &Arc<AppState>) {
+    let is_anchor = state.self_node_id == "sebastian";
+    let eth0_start = Instant::now();
+    let eth0_ok = if is_anchor {
+        tokio::time::timeout(Duration::from_millis(500), TcpStream::connect("192.168.0.1:80"))
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    let eth0_rtt_ms = if eth0_ok {
+        eth0_start.elapsed().as_secs_f64() * 1000.0
+    } else {
+        999.0
+    };
+
+    let wan_start = Instant::now();
+    let wan_ok = tokio::time::timeout(Duration::from_millis(500), TcpStream::connect("10.0.0.43:80"))
+        .await
+        .map(|r| r.is_ok())
+        .unwrap_or(false);
+    let wan_rtt_ms = if wan_ok {
+        wan_start.elapsed().as_secs_f64() * 1000.0
+    } else {
+        999.0
+    };
+
+    let mut relay_ok = false;
+    let mut remote_failover = false;
+    let mut neighbors = if is_anchor {
+        read_192_arp_neighbors()
+    } else {
+        Vec::new()
+    };
+
+    if !is_anchor && !eth0_ok {
+        if let Some(remote) = http_get_json_simple("10.0.0.60", 8901, "/api/link/router", 800).await {
+            let rem_eth0 = remote
+                .get("eth0_reachable")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let rem_wan = remote
+                .get("wan_reachable")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            relay_ok = rem_eth0 || rem_wan;
+            remote_failover = remote
+                .get("loose_cord_failover_active")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if let Some(arr) = remote.get("subnet_192_neighbors").and_then(|v| v.as_array()) {
+                neighbors = arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect();
+            }
+        }
+    }
+
+    let (active_path, mut failover_active) = select_router_path(eth0_ok, wan_ok, relay_ok, is_anchor);
+    if !is_anchor && relay_ok {
+        failover_active = remote_failover;
+    }
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    {
+        let mut rn = state.router_node.write().await;
+        rn.eth0_reachable = eth0_ok;
+        rn.wan_reachable = wan_ok;
+        rn.relay_reachable = relay_ok;
+        rn.eth0_rtt_ms = eth0_rtt_ms;
+        rn.wan_rtt_ms = wan_rtt_ms;
+        rn.active_path = active_path.to_string();
+        rn.loose_cord_failover_active = failover_active;
+        rn.subnet_192_neighbors = neighbors;
+        rn.last_checked_unix = now_unix;
+    }
+
+    let online = eth0_ok || wan_ok || relay_ok;
+    let best_rtt = if eth0_ok {
+        eth0_rtt_ms
+    } else if wan_ok {
+        wan_rtt_ms
+    } else if relay_ok {
+        5.0
+    } else {
+        999.0
+    };
+    let mut peers = state.peers.write().await;
+    if let Some(p) = peers.get_mut("tenda_ac19") {
+        p.wifi_score = if online { score_link(-55, best_rtt, 0.0) } else { 0 };
+        p.active_bearer = if online {
+            BearerType::WifiLan
+        } else {
+            BearerType::StandaloneLocal
+        };
+        p.rtt_ms = best_rtt;
+        if online {
+            p.last_seen_unix = now_unix;
+        }
+    }
+}
+
 pub async fn probe_peer_bearer(state: &Arc<AppState>, peer_id: &str) {
+    if peer_id == "tenda_ac19" {
+        return;
+    }
     let peer_info = {
         let peers = state.peers.read().await;
         peers.get(peer_id).cloned()
@@ -551,12 +899,13 @@ pub async fn send_frame_to_stream(
 
 pub async fn read_frame_from_stream(
     stream: &mut tokio::net::TcpStream,
-) -> Result<EncryptedFrame, String> {
+) -> Result<Option<EncryptedFrame>, String> {
     let mut len_buf = [0u8; 4];
-    stream
-        .read_exact(&mut len_buf)
-        .await
-        .map_err(|e| format!("read len error: {}", e))?;
+    match stream.read_exact(&mut len_buf).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(format!("read len error: {}", e)),
+    }
     let len = u32::from_le_bytes(len_buf) as usize;
     if len > 1_000_000 {
         return Err("frame too large (>1MB)".into());
@@ -566,7 +915,8 @@ pub async fn read_frame_from_stream(
         .read_exact(&mut payload)
         .await
         .map_err(|e| format!("read payload error: {}", e))?;
-    serde_json::from_slice(&payload).map_err(|e| format!("frame deserialize: {}", e))
+    let frame = serde_json::from_slice(&payload).map_err(|e| format!("frame deserialize: {}", e))?;
+    Ok(Some(frame))
 }
 
 pub async fn dispatch_directive_to_peer(
@@ -616,7 +966,8 @@ pub async fn dispatch_directive_to_peer(
 
 pub async fn handle_incoming_frame(state: Arc<AppState>, mut stream: tokio::net::TcpStream) {
     match read_frame_from_stream(&mut stream).await {
-        Ok(frame) => match state.decrypt(&frame) {
+        Ok(None) => {}
+        Ok(Some(frame)) => match state.decrypt(&frame) {
             Ok(plaintext) => match serde_json::from_slice::<DirectivePayload>(&plaintext) {
                 Ok(directive) => {
                     info!(
@@ -740,6 +1091,9 @@ pub fn spawn_maintenance_loop(state: Arc<AppState>) {
 
             // 1. Network environment & tethering status
             probe_network_environment(&state).await;
+
+            // 1b. Tenda AC19 router node health & failover path
+            probe_tenda_router_node(&state).await;
 
             // 2. Peer probing
             let peer_keys: Vec<String> = {
@@ -878,6 +1232,208 @@ async fn get_tether_status(State(state): State<Arc<AppState>>) -> impl IntoRespo
     Json(json!(*t))
 }
 
+async fn get_router_node(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let rn = state.router_node.read().await;
+    Json(json!(*rn))
+}
+
+async fn get_repeater_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let tethering = state.tethering.read().await.clone();
+    let router_node = state.router_node.read().await.clone();
+    let peers = state.peers.read().await.clone();
+    Json(json!({
+        "self_node_id": state.self_node_id,
+        "self_lan_ip": state.self_lan_ip,
+        "tethering": tethering,
+        "router_node": router_node,
+        "peers": peers,
+    }))
+}
+
+#[derive(Deserialize)]
+struct RepeaterRelayRequest {
+    pub target_url: String,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub body: Option<serde_json::Value>,
+}
+
+fn parse_allowed_local_url(url: &str) -> Result<(String, u16, String), String> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| "only http:// local targets are supported".to_string())?;
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (
+            h.to_string(),
+            p.parse::<u16>().map_err(|_| "invalid port".to_string())?,
+        ),
+        None => (authority.to_string(), 80),
+    };
+    let allowed = host.starts_with("192.168.0.")
+        || host.starts_with("10.0.0.")
+        || host == "127.0.0.1";
+    if !allowed {
+        return Err(format!("target host '{}' is outside Kuroshio local subnets", host));
+    }
+    Ok((host, port, path.to_string()))
+}
+
+async fn exec_http_relay(
+    host: &str,
+    port: u16,
+    path: &str,
+    method: &str,
+    body_bytes: Option<&[u8]>,
+) -> Result<(u16, String), String> {
+    let addr = format!("{}:{}", host, port);
+    let mut stream = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&addr))
+        .await
+        .map_err(|_| format!("connect timeout to {}", addr))?
+        .map_err(|e| format!("connect failed to {}: {}", addr, e))?;
+
+    let mut req = format!(
+        "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+        method, path, addr
+    );
+    if let Some(b) = body_bytes {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            b.len()
+        ));
+    }
+    req.push_str("\r\n");
+
+    tokio::time::timeout(Duration::from_secs(3), stream.write_all(req.as_bytes()))
+        .await
+        .map_err(|_| "write header timeout".to_string())?
+        .map_err(|e| format!("write header error: {}", e))?;
+    if let Some(b) = body_bytes {
+        tokio::time::timeout(Duration::from_secs(3), stream.write_all(b))
+            .await
+            .map_err(|_| "write body timeout".to_string())?
+            .map_err(|e| format!("write body error: {}", e))?;
+    }
+    let _ = stream.flush().await;
+
+    let mut raw = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut raw)).await;
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "malformed upstream HTTP response".to_string())?;
+    let hdr = String::from_utf8_lossy(&raw[..sep]);
+    let status = hdr
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(502);
+    let body_slice = &raw[sep + 4..];
+    let capped = &body_slice[..body_slice.len().min(65_536)];
+    Ok((status, String::from_utf8_lossy(capped).to_string()))
+}
+
+async fn repeater_relay_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RepeaterRelayRequest>,
+) -> impl IntoResponse {
+    let (host, port, path) = match parse_allowed_local_url(&req.target_url) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": err })),
+            );
+        }
+    };
+
+    let method = req
+        .method
+        .as_deref()
+        .unwrap_or("GET")
+        .to_ascii_uppercase();
+    if method != "GET" && method != "POST" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "method must be GET or POST" })),
+        );
+    }
+
+    // Forward 192.168.0.* targets automatically through Screen Pi (10.0.0.60) when called on another node
+    if host.starts_with("192.168.0.") && state.self_node_id != "sebastian" {
+        let forward_payload = json!({
+            "target_url": req.target_url,
+            "method": method,
+            "body": req.body,
+        });
+        let encoded = serde_json::to_vec(&forward_payload).unwrap_or_default();
+        return match exec_http_relay(
+            "10.0.0.60",
+            HTTP_PORT,
+            "/api/link/repeater/relay",
+            "POST",
+            Some(&encoded),
+        )
+        .await
+        {
+            Ok((status, resp_body)) => {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&resp_body) {
+                    (
+                        StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
+                        Json(val),
+                    )
+                } else {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "ok": status < 400,
+                            "status": status,
+                            "via_node": format!("{}->sebastian", state.self_node_id),
+                            "target": req.target_url,
+                            "body": resp_body,
+                        })),
+                    )
+                }
+            }
+            Err(err) => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "ok": false, "error": err })),
+            ),
+        };
+    }
+
+    let body_bytes = req
+        .body
+        .as_ref()
+        .and_then(|v| serde_json::to_vec(v).ok());
+    match exec_http_relay(&host, port, &path, &method, body_bytes.as_deref()).await {
+        Ok((status, body_text)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": status < 400,
+                "status": status,
+                "via_node": state.self_node_id,
+                "target": req.target_url,
+                "body": body_text,
+            })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "ok": false,
+                "via_node": state.self_node_id,
+                "target": req.target_url,
+                "error": err,
+            })),
+        ),
+    }
+}
+
 pub fn make_app(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health_check))
@@ -885,6 +1441,9 @@ pub fn make_app(state: Arc<AppState>) -> Router {
         .route("/api/link/send", post(send_directive_handler))
         .route("/api/link/inbox", get(get_inbox_handler))
         .route("/api/link/tether/status", get(get_tether_status))
+        .route("/api/link/router", get(get_router_node))
+        .route("/api/link/repeater/status", get(get_repeater_status))
+        .route("/api/link/repeater/relay", post(repeater_relay_handler))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -1012,6 +1571,26 @@ async fn register_known_peers(state: &Arc<AppState>, self_id: &str) {
             );
         }
     }
+
+    peers.insert(
+        "tenda_ac19".into(),
+        ClusterPeer {
+            node_id: "tenda_ac19".into(),
+            hostname: "did:atlantis:tenda-ac19".into(),
+            lan_ip: if self_id == "sebastian" {
+                "192.168.0.1".into()
+            } else {
+                "10.0.0.43".into()
+            },
+            bt_mac: "04:95:E6:55:0C:70".into(),
+            last_seen_unix: 0,
+            wifi_score: 0,
+            bt_score: 0,
+            active_bearer: BearerType::StandaloneLocal,
+            rtt_ms: 999.0,
+            is_wan_gateway: false,
+        },
+    );
 }
 
 // -----------------------------------------------------------------------------
@@ -1072,5 +1651,45 @@ mod tests {
 
         let decrypted = state.decrypt(&frame).expect("decryption failed");
         assert_eq!(plaintext, decrypted);
+    }
+
+    #[test]
+    fn test_tenda_router_failover_paths() {
+        assert_eq!(
+            select_router_path(true, false, false, true),
+            ("ETH0_DIRECT_192_168_0_1", false)
+        );
+        assert_eq!(
+            select_router_path(false, true, false, true),
+            ("WLAN0_WISP_10_0_0_43", true)
+        );
+        assert_eq!(
+            select_router_path(false, false, true, true),
+            ("PI_REPEATER_RELAY_60", true)
+        );
+        assert_eq!(
+            select_router_path(false, false, true, false),
+            ("PI_REPEATER_RELAY_60", false)
+        );
+        assert_eq!(
+            select_router_path(false, false, false, true),
+            ("OFFLINE", true)
+        );
+    }
+
+    #[test]
+    fn test_relay_url_subnet_allowlist() {
+        let (h, p, path) = parse_allowed_local_url("http://192.168.0.1/js/macro_config.js").unwrap();
+        assert_eq!(h, "192.168.0.1");
+        assert_eq!(p, 80);
+        assert_eq!(path, "/js/macro_config.js");
+
+        let (h2, p2, path2) = parse_allowed_local_url("http://10.0.0.60:8901/api/link/router").unwrap();
+        assert_eq!(h2, "10.0.0.60");
+        assert_eq!(p2, 8901);
+        assert_eq!(path2, "/api/link/router");
+
+        assert!(parse_allowed_local_url("http://169.254.169.254/latest").is_err());
+        assert!(parse_allowed_local_url("https://example.com/").is_err());
     }
 }

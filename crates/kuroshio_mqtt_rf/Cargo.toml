@@ -1,0 +1,11 @@
+[package]
+name = "kuroshio_mqtt_rf"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Pure-Rust MQTT v3.1.1 protocol broker and RF antenna transceiver daemon"
+
+[dependencies]
+tokio = { workspace = true, features = ["full"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }

@@ -10,6 +10,8 @@ members = [
     "crates/kuroshio_mesh",
     "crates/atlantis_pi_services",
     "crates/tr7n7t7_car_sentry",
+    "crates/kuroshio_mqtt_rf",
+    "crates/kuroshio_messenger",
 ]
 
 [workspace.package]

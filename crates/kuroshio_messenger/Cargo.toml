@@ -1,0 +1,13 @@
+[package]
+name = "kuroshio_messenger"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Pure-Rust global agent quick-messenger popup, WebSocket real-time chat, and mobile voice dictation pipeline"
+
+[dependencies]
+tokio = { workspace = true, features = ["full"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+axum = { version = "0.7", features = ["ws"] }
+tower-http = { version = "0.5", features = ["cors"] }

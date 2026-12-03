@@ -11,6 +11,7 @@ struct AppState {
     browser_owner_did: Option<String>,
     browser_signaling_url: Option<String>,
     watchtower_presence_token: Option<String>,
+    venture_owner_did: Option<String>,
 }
 // Enough for provider JWTs and a 500-character UTF-8 chat message. Bound
 // extraction before allocation/JSON parsing, including chunked request bodies.
@@ -153,6 +154,33 @@ async fn get_auth_me(State(state): State<Arc<AppState>>, headers: HeaderMap)
     Ok(Json(serde_json::json!({"principal_did":principal,"linked_solana_wallet":wallet})))
 }
 
+async fn get_venture_spatial(State(state): State<Arc<AppState>>, headers: HeaderMap)
+    -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let principal = authenticate_session(&state, &headers)?;
+    let Some(owner) = state.venture_owner_did.as_deref() else {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "Venture owner is not configured".into()));
+    };
+    if principal != owner { return Err((StatusCode::FORBIDDEN, "Venture owner only".into())); }
+    let token = bearer(&headers)?;
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5))
+        .build().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Venture transport unavailable".into()))?;
+    let mut response = client.get("https://office.tr7n7t7.com/api/office/venture/spatial")
+        .bearer_auth(token).send().await
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Venture office unavailable".into()))?;
+    if !response.status().is_success() {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "Venture office declined projection".into()));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| (StatusCode::BAD_GATEWAY, "Venture response incomplete".into()))? {
+        if body.len().saturating_add(chunk.len()) > 262_144 {
+            return Err((StatusCode::BAD_GATEWAY, "Venture response too large".into()));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let value = serde_json::from_slice(&body).map_err(|_| (StatusCode::BAD_GATEWAY, "Invalid venture projection".into()))?;
+    Ok(Json(value))
+}
+
 async fn get_account_estate(State(state): State<Arc<AppState>>, headers: HeaderMap)
     -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let principal = authenticate_session(&state, &headers)?;
@@ -189,16 +217,42 @@ async fn post_personal_planet(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn resolved_node_browser_config(state: &AppState) -> (Option<String>, Option<String>) {
-    let owner = state.browser_owner_did.clone()
-        .or_else(|| std::env::var("ATLANTIS_NODE_BROWSER_OWNER_DID").ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let signaling = state.browser_signaling_url.clone()
-        .or_else(|| std::env::var("ATLANTIS_NODE_BROWSER_SIGNALING_URL").ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && (s.starts_with("wss://") || s.starts_with("https://")));
+fn normalize_signaling_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !home_node::sessions::valid_https_or_wss_url(trimmed) {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn resolved_node_browser_config_with(
+    state: &AppState,
+    env_owner: Option<&str>,
+    env_signaling: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let owner = state.browser_owner_did.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            env_owner
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    let signaling = state.browser_signaling_url.as_deref()
+        .and_then(normalize_signaling_url)
+        .or_else(|| env_signaling.and_then(normalize_signaling_url));
     (owner, signaling)
+}
+
+fn resolved_node_browser_config(state: &AppState) -> (Option<String>, Option<String>) {
+    resolved_node_browser_config_with(
+        state,
+        std::env::var("ATLANTIS_NODE_BROWSER_OWNER_DID").ok().as_deref(),
+        std::env::var("ATLANTIS_NODE_BROWSER_SIGNALING_URL").ok().as_deref(),
+    )
 }
 
 fn node_browser_error(err: home_node::sessions::NodeBrowserError) -> (StatusCode, String) {
@@ -327,14 +381,25 @@ async fn get_node_browser_capability(State(state): State<Arc<AppState>>, headers
         .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     let bound_node_count = nodes.len();
     let bound_screen_count: usize = nodes.iter().map(|n| n.screens.len()).sum();
-    let has_node_stream = nodes.iter().any(|n| n.stream_signaling_url.is_some());
+    let node_signaling_url = nodes
+        .iter()
+        .filter_map(|n| n.stream_signaling_url.as_deref())
+        .find_map(normalize_signaling_url);
     let authorized = owner.as_deref() == Some(principal.as_str()) || bound_node_count > 0;
-    let available = authorized && (signaling_url.is_some() || has_node_stream);
+    // Match create_node_screen_session precedence (bound node stream first, server env fallback)
+    // and never disclose server signaling configuration to unauthorized callers.
+    let effective_signaling_url = if authorized {
+        node_signaling_url.or(signaling_url)
+    } else {
+        None
+    };
+    let available = authorized && effective_signaling_url.is_some();
     Ok(Json(serde_json::json!({
         "authorized": authorized,
         "available": available,
         "bound_node_count": bound_node_count,
         "bound_screen_count": bound_screen_count,
+        "signaling_url": effective_signaling_url,
         "reason": if available { "Node browser worker ready for authenticated owner" }
                   else if authorized { "Browser worker and private stream are not deployed" }
                   else { "No Home Node browser is bound to this account" }
@@ -583,7 +648,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let browser_owner_did = std::env::var("ATLANTIS_NODE_BROWSER_OWNER_DID").ok()
         .map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let browser_signaling_url = std::env::var("ATLANTIS_NODE_BROWSER_SIGNALING_URL").ok()
-        .map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        .and_then(|s| normalize_signaling_url(&s));
     let state = Arc::new(AppState {
         verifier: RwLock::new(verifier),
         sessions: Mutex::new(sessions),
@@ -593,6 +658,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|directory| std::fs::read_to_string(std::path::PathBuf::from(directory).join("SCUTTLE_PRESENCE_TOKEN")).ok())
             .map(|contents| contents.trim().to_owned())
             .filter(|token| token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())),
+        venture_owner_did: std::env::var("KUROSHIO_OFFICE_OWNER_DID").ok()
+            .filter(|did| did.starts_with("did:atlantis:") && did.len() >= 20),
     });
     let origins: Vec<HeaderValue> = std::env::var("ATLANTIS_AUTH_ORIGINS")?
         .split(',').map(|v| v.trim().parse()).collect::<Result<_,_>>()?;
@@ -609,6 +676,7 @@ fn auth_router(state: Arc<AppState>, origins: Vec<HeaderValue>) -> Router {
     Router::new()
         .route("/api/auth/oidc", post(post_auth_oidc_login))
         .route("/api/auth/me", get(get_auth_me))
+        .route("/api/auth/venture/spatial", get(get_venture_spatial))
         .route("/api/auth/estate", get(get_account_estate))
         .route("/api/auth/estate/planet", post(post_personal_planet))
         .route("/api/auth/nodes", get(get_account_nodes).post(post_account_node))
@@ -669,6 +737,7 @@ mod tests {
             browser_owner_did: None,
             browser_signaling_url: None,
             watchtower_presence_token: None,
+            venture_owner_did: None,
         });
         (auth_router(state.clone(), vec![HeaderValue::from_static("https://play.example")]), state, alice, bob)
     }
@@ -678,6 +747,24 @@ mod tests {
             .header("authorization", format!("Bearer {token}"))
             .header("content-type", "application/json")
             .body(Body::from(body)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn venture_spatial_requires_owner_session() {
+        let (router, _, alice, _) = fixture();
+        let path = "/api/auth/venture/spatial";
+        let get = |token: Option<&str>| {
+            let mut request = Request::builder().uri(path);
+            if let Some(token) = token { request = request.header("authorization", format!("Bearer {token}")); }
+            request.body(Body::empty()).unwrap()
+        };
+        assert_eq!(router.clone().oneshot(get(None)).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(router.oneshot(get(Some(&alice))).await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+        let (old_router, mut state, _, bob) = fixture();
+        drop(old_router);
+        Arc::get_mut(&mut state).unwrap().venture_owner_did = Some("did:atlantis:alice".into());
+        let router = auth_router(state, vec![HeaderValue::from_static("https://play.example")]);
+        assert_eq!(router.oneshot(get(Some(&bob))).await.unwrap().status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -780,6 +867,7 @@ mod tests {
             browser_owner_did: Some("did:atlantis:alice".into()),
             browser_signaling_url: None,
             watchtower_presence_token: None,
+            venture_owner_did: None,
         });
         let router_unconfigured = auth_router(state_unconfigured, vec![HeaderValue::from_static("https://play.example")]);
         let res_unconfigured = router_unconfigured.oneshot(post(
@@ -798,6 +886,7 @@ mod tests {
             browser_owner_did: Some("did:atlantis:alice".into()),
             browser_signaling_url: Some("wss://node.example/rtc".into()),
             watchtower_presence_token: None,
+            venture_owner_did: None,
         });
         let router = auth_router(state, vec![HeaderValue::from_static("https://play.example")]);
 
@@ -814,6 +903,7 @@ mod tests {
         ).unwrap();
         assert_eq!(cap_json["authorized"], serde_json::Value::Bool(true));
         assert_eq!(cap_json["available"], serde_json::Value::Bool(true));
+        assert_eq!(cap_json["signaling_url"], serde_json::json!("wss://node.example/rtc"));
 
         let bob_create = router.clone().oneshot(post(
             "/api/node-browser/sessions",
@@ -1282,5 +1372,172 @@ mod tests {
         let list_doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let nodes = list_doc["nodes"].as_array().unwrap();
         assert!(nodes.iter().any(|n| n["node_id"] == "test_pi_01"));
+    }
+
+    #[tokio::test]
+    async fn node_browser_capability_resolves_signaling_url_and_hides_from_non_owners() {
+        let mut sessions = home_node::sessions::SessionStore::open(":memory:").unwrap();
+        let now = current_time().unwrap();
+        let (alice, _) = sessions.issue("did:atlantis:alice", now, now + 3600).unwrap();
+        let (bob, _) = sessions.issue("did:atlantis:bob", now, now + 3600).unwrap();
+
+        // 1. Validate resolved_node_browser_config_with fallback and LAN/http rejection
+        let mut state_mut = AppState {
+            verifier: RwLock::new(home_node::GoogleJwksVerifier::new("fixture.apps.googleusercontent.com")),
+            sessions: Mutex::new(sessions),
+            browser_owner_did: None,
+            browser_signaling_url: None,
+            watchtower_presence_token: None,
+            venture_owner_did: None,
+        };
+        let (o1, s1) = resolved_node_browser_config_with(
+            &state_mut,
+            Some("  did:atlantis:alice  "),
+            Some("  wss://env.tr7n7t7.example/rtc  "),
+        );
+        assert_eq!(o1.as_deref(), Some("did:atlantis:alice"));
+        assert_eq!(s1.as_deref(), Some("wss://env.tr7n7t7.example/rtc"));
+
+        // Reject LAN / non-HTTPS-WSS signaling URLs consistently with SessionStore
+        let (_, s_lan) = resolved_node_browser_config_with(
+            &state_mut,
+            Some("did:atlantis:alice"),
+            Some("https://10.0.0.60:8089/rtc"),
+        );
+        assert!(s_lan.is_none());
+        let (_, s_http) = resolved_node_browser_config_with(
+            &state_mut,
+            Some("did:atlantis:alice"),
+            Some("http://stream.tr7n7t7.example/rtc"),
+        );
+        assert!(s_http.is_none());
+
+        state_mut.browser_signaling_url = Some("https://10.0.0.60:8089/rtc".into());
+        let (_, s_fallback) = resolved_node_browser_config_with(
+            &state_mut,
+            Some("did:atlantis:alice"),
+            Some("https://fallback.tr7n7t7.example/rtc"),
+        );
+        assert_eq!(s_fallback.as_deref(), Some("https://fallback.tr7n7t7.example/rtc"));
+
+        // 2. Non-owner never receives server signaling_url
+        state_mut.browser_owner_did = Some("did:atlantis:alice".into());
+        state_mut.browser_signaling_url = Some("wss://fallback.tr7n7t7.example/rtc".into());
+        let state = Arc::new(state_mut);
+        let router = auth_router(state, vec![HeaderValue::from_static("https://play.example")]);
+
+        let cap_get = |tok: &str| Request::builder()
+            .method("GET")
+            .uri("/api/auth/node-browser/capability")
+            .header("authorization", format!("Bearer {tok}"))
+            .body(Body::empty())
+            .unwrap();
+
+        let alice_cap = router.clone().oneshot(cap_get(&alice)).await.unwrap();
+        assert_eq!(alice_cap.status(), StatusCode::OK);
+        let alice_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(alice_cap.into_body(), AUTH_JSON_LIMIT).await.unwrap(),
+        ).unwrap();
+        assert_eq!(alice_json["authorized"], true);
+        assert_eq!(alice_json["available"], true);
+        assert_eq!(alice_json["signaling_url"], "wss://fallback.tr7n7t7.example/rtc");
+
+        let bob_cap = router.clone().oneshot(cap_get(&bob)).await.unwrap();
+        assert_eq!(bob_cap.status(), StatusCode::OK);
+        let bob_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(bob_cap.into_body(), AUTH_JSON_LIMIT).await.unwrap(),
+        ).unwrap();
+        assert_eq!(bob_json["authorized"], false);
+        assert_eq!(bob_json["available"], false);
+        assert!(bob_json["signaling_url"].is_null());
+
+        // 3. Bound node without stream_signaling_url falls back to server signaling_url,
+        //    while bound node WITH stream_signaling_url takes precedence.
+        let reg_no_stream = router.clone().oneshot(post(
+            "/api/auth/nodes",
+            &bob,
+            serde_json::json!({
+                "node_id": "screen_pi_60",
+                "label": "Screen Pi",
+                "office_id": "kuroshio_hq",
+                "role": "Display Console",
+                "stream_signaling_url": null,
+                "status": "ONLINE",
+                "cpu_usage_pct": 12.0,
+                "ram_usage_pct": 30.0
+            }).to_string(),
+        )).await.unwrap();
+        assert_eq!(reg_no_stream.status(), StatusCode::OK);
+
+        let bob_cap2 = router.clone().oneshot(cap_get(&bob)).await.unwrap();
+        let bob_json2: serde_json::Value = serde_json::from_slice(
+            &to_bytes(bob_cap2.into_body(), AUTH_JSON_LIMIT).await.unwrap(),
+        ).unwrap();
+        assert_eq!(bob_json2["authorized"], true);
+        assert_eq!(bob_json2["available"], true);
+        assert_eq!(bob_json2["bound_node_count"], 1);
+        assert_eq!(bob_json2["bound_screen_count"], 1);
+        assert_eq!(bob_json2["signaling_url"], "wss://fallback.tr7n7t7.example/rtc");
+
+        let reg_with_stream = router.clone().oneshot(post(
+            "/api/auth/nodes",
+            &bob,
+            serde_json::json!({
+                "node_id": "screen_pi_60",
+                "label": "Screen Pi",
+                "office_id": "kuroshio_hq",
+                "role": "Display Console",
+                "stream_signaling_url": "wss://pi60-stream.tr7n7t7.example/rtc",
+                "status": "ONLINE",
+                "cpu_usage_pct": 12.0,
+                "ram_usage_pct": 30.0
+            }).to_string(),
+        )).await.unwrap();
+        assert_eq!(reg_with_stream.status(), StatusCode::OK);
+
+        let bob_cap3 = router.clone().oneshot(cap_get(&bob)).await.unwrap();
+        let bob_json3: serde_json::Value = serde_json::from_slice(
+            &to_bytes(bob_cap3.into_body(), AUTH_JSON_LIMIT).await.unwrap(),
+        ).unwrap();
+        assert_eq!(bob_json3["authorized"], true);
+        assert_eq!(bob_json3["available"], true);
+        assert_eq!(bob_json3["signaling_url"], "wss://pi60-stream.tr7n7t7.example/rtc");
+
+        // 4. Server without ATLANTIS_NODE_BROWSER_SIGNALING_URL still exposes bound node stream_signaling_url
+        let mut sessions_no_srv = home_node::sessions::SessionStore::open(":memory:").unwrap();
+        let (carol, _) = sessions_no_srv.issue("did:atlantis:carol", now, now + 3600).unwrap();
+        let state_no_srv = Arc::new(AppState {
+            verifier: RwLock::new(home_node::GoogleJwksVerifier::new("fixture.apps.googleusercontent.com")),
+            sessions: Mutex::new(sessions_no_srv),
+            browser_owner_did: None,
+            browser_signaling_url: None,
+            watchtower_presence_token: None,
+            venture_owner_did: None,
+        });
+        let router_no_srv = auth_router(state_no_srv, vec![HeaderValue::from_static("https://play.example")]);
+        assert_eq!(
+            router_no_srv.clone().oneshot(post(
+                "/api/auth/nodes",
+                &carol,
+                serde_json::json!({
+                    "node_id": "carol_pi_60",
+                    "label": "Carol Pi",
+                    "office_id": "kuroshio_hq",
+                    "role": "Remote Compute",
+                    "stream_signaling_url": "https://carol-rtc.tr7n7t7.example/rtc",
+                    "status": "ONLINE",
+                    "cpu_usage_pct": 8.0,
+                    "ram_usage_pct": 25.0
+                }).to_string(),
+            )).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let carol_cap = router_no_srv.oneshot(cap_get(&carol)).await.unwrap();
+        let carol_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(carol_cap.into_body(), AUTH_JSON_LIMIT).await.unwrap(),
+        ).unwrap();
+        assert_eq!(carol_json["authorized"], true);
+        assert_eq!(carol_json["available"], true);
+        assert_eq!(carol_json["signaling_url"], "https://carol-rtc.tr7n7t7.example/rtc");
     }
 }

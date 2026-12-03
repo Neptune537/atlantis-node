@@ -1729,9 +1729,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (shutdown_tx, _) = tokio::sync::broadcast::channel::<()>(1);
 
     // Setup REST API Router on Port 8081
+    let health_node_id = node_id.clone();
+    let api_health_node_id = node_id.clone();
     let api_router = Router::new()
-        .route("/health", get(|| async { axum::Json(serde_json::json!({ "status": "ok", "service": "home_node", "node_id": "atlantis-primary" })) }))
-        .route("/api/health", get(|| async { axum::Json(serde_json::json!({ "status": "ok", "service": "home_node", "node_id": "atlantis-primary" })) }))
+        .route("/health", get(move || {
+            let nid = health_node_id.clone();
+            async move { axum::Json(serde_json::json!({ "status": "ok", "service": "home_node", "node_id": nid })) }
+        }))
+        .route("/api/health", get(move || {
+            let nid = api_health_node_id.clone();
+            async move { axum::Json(serde_json::json!({ "status": "ok", "service": "home_node", "node_id": nid })) }
+        }))
         .route("/media/latest_reel.mp4", get(|| async {
             // Prefer env paths; keep Triton host defaults as last-resort fallbacks for live media.
             let primary = std::env::var("ATLANTIS_LATEST_REEL_PATH").ok();

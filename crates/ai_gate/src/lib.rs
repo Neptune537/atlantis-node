@@ -208,6 +208,14 @@ impl RevolverChamber {
     }
 }
 
+/// Weighting profile supplied by a Carousel/Revolver Head (such as Levi) for chamber arbitration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChamberWeightProfile {
+    pub slot_id: String,
+    pub weight: f64,
+    pub affinity_bonus: f64,
+}
+
 /// The result returned when firing the revolver.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RevolverFireResult {
@@ -367,6 +375,79 @@ impl AiModelRevolver {
             chamber_index: self.current_cylinder_index,
             total_chambers: total,
             message: "All free model revolver limits met or exhausted; defaulted to Google Gemini Free Tier".to_string(),
+        }
+    }
+
+    /// Spins and fires the highest-weighted available chamber (with cylinder offset tie-breaking),
+    /// defaulting to the Gemini Free Tier when all chambers are rate-limited or exhausted.
+    pub fn spin_and_fire_weighted(
+        &mut self,
+        weights: &[ChamberWeightProfile],
+        now_secs: u64,
+    ) -> RevolverFireResult {
+        let total = self.chambers.len();
+        if total == 0 {
+            self.gemini_fallback.record_fire(now_secs);
+            return RevolverFireResult {
+                chamber: self.gemini_fallback.clone(),
+                is_gemini_fallback: true,
+                chamber_index: 0,
+                total_chambers: 0,
+                message: "No revolver chambers loaded; defaulting directly to Gemini Free Tier"
+                    .to_string(),
+            };
+        }
+
+        let cursor = self.current_cylinder_index % total;
+        let mut best: Option<(usize, f64, usize)> = None;
+
+        for idx in 0..total {
+            if !self.chambers[idx].is_available(now_secs) {
+                continue;
+            }
+            let effective_weight = weights
+                .iter()
+                .find(|w| w.slot_id == self.chambers[idx].slot_id)
+                .map(|w| w.weight + w.affinity_bonus)
+                .unwrap_or(0.0);
+            let ring_dist = (idx + total - cursor) % total;
+            let replace = match best {
+                None => true,
+                Some((_, best_w, best_dist)) => {
+                    effective_weight > best_w + 1e-9
+                        || ((effective_weight - best_w).abs() <= 1e-9 && ring_dist < best_dist)
+                }
+            };
+            if replace {
+                best = Some((idx, effective_weight, ring_dist));
+            }
+        }
+
+        if let Some((winning_idx, winning_weight, _)) = best {
+            self.chambers[winning_idx].record_fire(now_secs);
+            self.current_cylinder_index = (winning_idx + 1) % total;
+            let chamber = self.chambers[winning_idx].clone();
+            return RevolverFireResult {
+                chamber: chamber.clone(),
+                is_gemini_fallback: false,
+                chamber_index: winning_idx,
+                total_chambers: total,
+                message: format!(
+                    "Fired weighted carousel chamber [{}] ({}, score={:.3})",
+                    winning_idx, chamber.model_name, winning_weight
+                ),
+            };
+        }
+
+        self.gemini_fallback.record_fire(now_secs);
+        RevolverFireResult {
+            chamber: self.gemini_fallback.clone(),
+            is_gemini_fallback: true,
+            chamber_index: self.current_cylinder_index,
+            total_chambers: total,
+            message:
+                "All weighted revolver chambers exhausted or cooling down; defaulted to Google Gemini Free Tier"
+                    .to_string(),
         }
     }
 
@@ -679,5 +760,48 @@ mod tests {
         assert_eq!(revolver.chambers[0].current_minute_requests, 0);
         assert_eq!(revolver.chambers[0].total_successful_calls, 0);
         assert_eq!(revolver.chambers[0].status, ChamberStatus::RateLimited);
+    }
+
+    #[test]
+    fn test_revolver_weighted_carousel_selection_and_fallback() {
+        let mut revolver = AiModelRevolver::default();
+        let now_secs = 300_000;
+
+        let profiles = vec![
+            ChamberWeightProfile {
+                slot_id: "groq_llama70b".to_string(),
+                weight: 0.70,
+                affinity_bonus: 0.0,
+            },
+            ChamberWeightProfile {
+                slot_id: "ollama_local".to_string(),
+                weight: 0.80,
+                affinity_bonus: 0.35,
+            },
+            ChamberWeightProfile {
+                slot_id: "cloudflare_llama".to_string(),
+                weight: 0.85,
+                affinity_bonus: 0.0,
+            },
+        ];
+
+        // Highest weighted chamber (ollama_local: 1.15) wins immediately.
+        let fire1 = revolver.spin_and_fire_weighted(&profiles, now_secs);
+        assert_eq!(fire1.chamber.slot_id, "ollama_local");
+        assert!(!fire1.is_gemini_fallback);
+
+        // Trip ollama_local; next highest (cloudflare_llama: 0.85) wins.
+        assert!(revolver.trip_chamber("ollama_local", now_secs, 120));
+        let fire2 = revolver.spin_and_fire_weighted(&profiles, now_secs);
+        assert_eq!(fire2.chamber.slot_id, "cloudflare_llama");
+        assert!(!fire2.is_gemini_fallback);
+
+        // Trip all chambers -> Gemini Free Tier fallback.
+        for chamber in &mut revolver.chambers {
+            chamber.trip_rate_limit(now_secs, 120);
+        }
+        let fallback = revolver.spin_and_fire_weighted(&profiles, now_secs);
+        assert!(fallback.is_gemini_fallback);
+        assert_eq!(fallback.chamber.slot_id, "gemini_free_tier");
     }
 }

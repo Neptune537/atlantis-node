@@ -283,7 +283,9 @@ fn valid_display_text(raw: &str, max_chars: usize) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-fn valid_https_or_wss_url(raw: &str) -> bool {
+/// Validates that `raw` is a public `https://` or `wss://` signaling URL without credentials,
+/// whitespace, control characters, or loopback/LAN-private hosts.
+pub fn valid_https_or_wss_url(raw: &str) -> bool {
     let s = raw.trim();
     let rest = if let Some(r) = s.strip_prefix("wss://") {
         r

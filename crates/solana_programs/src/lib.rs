@@ -17,6 +17,8 @@ pub mod nautpak_cache;
 pub use nautpak_cache::{NautpakCacheMetadata, NautpakCacheStats, StreamedNautpakCacheManager};
 pub mod slashing;
 pub use slashing::*;
+pub mod marketplace_swap;
+pub use marketplace_swap::*;
 
 pub const MIN_QUALIFYING_STAKE_USD: u64 = 10;
 pub const MONTHLY_SUBSCRIPTION_FEE_USD: u64 = 1;

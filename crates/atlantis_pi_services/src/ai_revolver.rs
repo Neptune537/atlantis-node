@@ -10,10 +10,12 @@
 //!   using `X-Atlantis-Vault-Token`
 //! - Exposes `/health`, `/v1/health`, `/v1/models`, `/v1/chat/completions`, and `/chat/completions`
 
-use ai_gate::{AiModelRevolver, ChamberStatus, RevolverChamber, RevolverFireResult};
+use ai_gate::{
+    AiModelRevolver, ChamberStatus, ChamberWeightProfile, RevolverChamber, RevolverFireResult,
+};
 use axum::{
     extract::{DefaultBodyLimit, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
@@ -27,7 +29,9 @@ use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, Mutex};
@@ -53,6 +57,8 @@ pub struct ChatCompletionRequest {
     pub temperature: Option<f32>,
     #[serde(default)]
     pub thinking_level: Option<String>,
+    #[serde(default)]
+    pub chamber_weights: Option<Vec<ChamberWeightProfile>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,6 +97,298 @@ pub struct RevolverHealthResponse {
 struct GatewayState {
     revolver: Mutex<AiModelRevolver>,
     xai_usage: Mutex<XaiUsageTotals>,
+    local_pool: LocalNodePool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalNodeKind {
+    OllamaGpu,
+    RustCpu,
+    LanEdge,
+    LanGpu,
+}
+
+impl LocalNodeKind {
+    fn is_lan_peer(self) -> bool {
+        matches!(self, Self::LanEdge | Self::LanGpu)
+    }
+}
+
+struct LocalNode {
+    id: String,
+    tier: String,
+    kind: LocalNodeKind,
+    endpoint_url: String,
+    model_name: String,
+    max_concurrency: usize,
+    in_flight: AtomicUsize,
+    total_requests: AtomicU64,
+    total_failures: AtomicU64,
+    last_latency_ms: AtomicU64,
+    cooldown_until_epoch: AtomicU64,
+}
+
+impl LocalNode {
+    fn new(
+        id: impl Into<String>,
+        tier: impl Into<String>,
+        kind: LocalNodeKind,
+        endpoint_url: impl Into<String>,
+        model_name: impl Into<String>,
+        max_concurrency: usize,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            tier: tier.into(),
+            kind,
+            endpoint_url: endpoint_url.into(),
+            model_name: model_name.into(),
+            max_concurrency: max_concurrency.max(1),
+            in_flight: AtomicUsize::new(0),
+            total_requests: AtomicU64::new(0),
+            total_failures: AtomicU64::new(0),
+            last_latency_ms: AtomicU64::new(0),
+            cooldown_until_epoch: AtomicU64::new(0),
+        }
+    }
+}
+
+struct InFlightGuard<'a>(&'a AtomicUsize);
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct LocalNodePool {
+    nodes: Vec<LocalNode>,
+}
+
+fn parse_concurrency_env(name: &str, default_val: usize) -> usize {
+    non_empty_env(name)
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(default_val)
+        .max(1)
+}
+
+impl LocalNodePool {
+    fn from_env() -> Self {
+        let mut nodes = Vec::new();
+
+        if non_empty_env("KUROSHIO_DISABLE_OLLAMA_LOCAL").as_deref() != Some("1") {
+            let ollama_url = non_empty_env("OLLAMA_URL")
+                .unwrap_or_else(|| "http://127.0.0.1:11434/api/chat".to_string());
+            let ollama_model =
+                non_empty_env("OLLAMA_MODEL").unwrap_or_else(|| "qwen2.5:1.5b".to_string());
+            let gpu_conc = parse_concurrency_env("KUROSHIO_GPU_MAX_CONCURRENCY", 2);
+            nodes.push(LocalNode::new(
+                "workstation_gpu",
+                "gpu",
+                LocalNodeKind::OllamaGpu,
+                ollama_url,
+                ollama_model,
+                gpu_conc,
+            ));
+        }
+
+        let cpu_id = non_empty_env("KUROSHIO_LOCAL_NODE_ID")
+            .unwrap_or_else(|| "workstation_cpu".to_string());
+        let cpu_tier =
+            non_empty_env("KUROSHIO_LOCAL_TIER").unwrap_or_else(|| "cpu".to_string());
+        let cpu_url = non_empty_env("KUROSHIO_LOCAL_MODEL_URL")
+            .unwrap_or_else(|| "http://127.0.0.1:1235/v1/chat/completions".to_string());
+        let cpu_conc = parse_concurrency_env("KUROSHIO_CPU_MAX_CONCURRENCY", 1);
+        nodes.push(LocalNode::new(
+            cpu_id,
+            cpu_tier,
+            LocalNodeKind::RustCpu,
+            cpu_url,
+            "default",
+            cpu_conc,
+        ));
+
+        if let Some(gpu_url) = non_empty_env("KUROSHIO_UPSTREAM_GPU_URL") {
+            let gpu_model = non_empty_env("KUROSHIO_UPSTREAM_GPU_MODEL")
+                .unwrap_or_else(|| "kuroshio-gpu".to_string());
+            let gpu_conc = parse_concurrency_env("KUROSHIO_UPSTREAM_GPU_MAX_CONCURRENCY", 2);
+            nodes.push(LocalNode::new(
+                "lan_upstream_gpu",
+                "gpu",
+                LocalNodeKind::LanGpu,
+                gpu_url,
+                gpu_model,
+                gpu_conc,
+            ));
+        }
+
+        if let Some(edge_url) = non_empty_env("KUROSHIO_EDGE_MODEL_URL") {
+            let edge_model = non_empty_env("KUROSHIO_EDGE_MODEL_NAME")
+                .unwrap_or_else(|| "kuroshio-local".to_string());
+            let edge_conc = parse_concurrency_env("KUROSHIO_EDGE_MAX_CONCURRENCY", 1);
+            nodes.push(LocalNode::new(
+                "screen_pi_edge",
+                "edge",
+                LocalNodeKind::LanEdge,
+                edge_url,
+                edge_model,
+                edge_conc,
+            ));
+        }
+
+        if let Some(raw_peers) = non_empty_env("KUROSHIO_LOCAL_PEERS") {
+            for (idx, entry) in raw_peers.split(',').enumerate() {
+                let trimmed = entry.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let (peer_id, peer_url) = match trimmed.split_once('=') {
+                    Some((id, url)) => {
+                        let id_t = id.trim();
+                        let url_t = url.trim();
+                        if url_t.is_empty() {
+                            continue;
+                        }
+                        let final_id = if id_t.is_empty() {
+                            format!("lan_edge_{}", idx + 1)
+                        } else {
+                            id_t.to_string()
+                        };
+                        (final_id, url_t.to_string())
+                    }
+                    None => (format!("lan_edge_{}", idx + 1), trimmed.to_string()),
+                };
+                if nodes.iter().any(|n| n.endpoint_url == peer_url) {
+                    continue;
+                }
+                nodes.push(LocalNode::new(
+                    peer_id,
+                    "edge",
+                    LocalNodeKind::LanEdge,
+                    peer_url,
+                    "kuroshio-local",
+                    1,
+                ));
+            }
+        }
+
+        Self { nodes }
+    }
+}
+
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn is_local_tier_model(req_model: &str) -> bool {
+    matches!(
+        req_model,
+        "kuroshio-local" | "kuroshio-gpu" | "kuroshio-edge" | "kuroshio-cluster-local"
+    )
+}
+
+fn select_local_candidates(
+    pool: &LocalNodePool,
+    req_model: &str,
+    prompt_chars: usize,
+    max_tokens: usize,
+    local_hop: u8,
+    now_epoch: u64,
+) -> Vec<usize> {
+    let is_lightweight = prompt_chars <= 400 && max_tokens <= 128;
+
+    let eligible = |idx: usize, allow_cooled: bool| -> bool {
+        let node = &pool.nodes[idx];
+        if local_hop >= 1 && node.kind.is_lan_peer() {
+            return false;
+        }
+        if !allow_cooled && node.cooldown_until_epoch.load(Ordering::Acquire) > now_epoch {
+            return false;
+        }
+        match req_model {
+            "kuroshio-local" => {
+                node.kind == LocalNodeKind::RustCpu
+                    || (local_hop == 0 && (node.tier == "gpu" || node.tier == "edge"))
+            }
+            "kuroshio-gpu" => node.tier == "gpu",
+            "kuroshio-edge" => {
+                node.tier == "edge" || (local_hop == 0 && node.kind == LocalNodeKind::RustCpu)
+            }
+            "kuroshio-cluster-local" => true,
+            _ => false,
+        }
+    };
+
+    let tier_rank = |node: &LocalNode| -> usize {
+        match req_model {
+            "kuroshio-local" => {
+                if node.kind == LocalNodeKind::RustCpu {
+                    0
+                } else if node.tier == "gpu" {
+                    1
+                } else if node.tier == "edge" {
+                    2
+                } else {
+                    3
+                }
+            }
+            "kuroshio-gpu" => match node.tier.as_str() {
+                "gpu" => 0,
+                _ => 1,
+            },
+            "kuroshio-edge" => {
+                if node.tier == "edge" {
+                    0
+                } else if node.kind == LocalNodeKind::RustCpu {
+                    1
+                } else {
+                    2
+                }
+            }
+            "kuroshio-cluster-local" => {
+                if is_lightweight {
+                    match node.tier.as_str() {
+                        "edge" => 0,
+                        "gpu" => 1,
+                        "cpu" => 2,
+                        _ => 3,
+                    }
+                } else {
+                    match node.tier.as_str() {
+                        "gpu" => 0,
+                        "cpu" => 1,
+                        "edge" => 2,
+                        _ => 3,
+                    }
+                }
+            }
+            _ => 9,
+        }
+    };
+
+    let mut selected: Vec<usize> = (0..pool.nodes.len())
+        .filter(|&i| eligible(i, false))
+        .collect();
+
+    if selected.is_empty() && matches!(req_model, "kuroshio-gpu" | "kuroshio-local") {
+        selected = (0..pool.nodes.len())
+            .filter(|&i| eligible(i, true))
+            .collect();
+    }
+
+    selected.sort_by_key(|&i| {
+        let node = &pool.nodes[i];
+        let in_flight = node.in_flight.load(Ordering::Acquire);
+        let max_c = node.max_concurrency.max(1);
+        let has_slot_rank = usize::from(in_flight >= max_c);
+        let util_pct = in_flight.saturating_mul(100) / max_c;
+        (has_slot_rank, tier_rank(node), util_pct, i)
+    });
+
+    selected
 }
 
 #[derive(Debug, Default)]
@@ -310,6 +608,10 @@ async fn get_models() -> Json<Value> {
         (hf_model, "huggingface"),
         ("Qwen/Qwen3-Coder-30B-A3B-Instruct:cheapest".to_string(), "huggingface"),
         ("revolver-auto".to_string(), "kuroshio-revolver"),
+        ("kuroshio-cluster-local".to_string(), "kuroshio-local-cluster"),
+        ("kuroshio-gpu".to_string(), "kuroshio-vulkan-gpu"),
+        ("kuroshio-local".to_string(), "kuroshio-rust-local"),
+        ("kuroshio-edge".to_string(), "kuroshio-lan-edge"),
         (ollama_model, "ollama-local"),
     ]);
 
@@ -366,6 +668,36 @@ async fn get_budgets(State(state): State<Arc<GatewayState>>) -> Json<Value> {
         "external_remaining_quota": "unknown"
     }));
     Json(json!({"sampled_at":now,"source":"gateway_local_budget","entries":entries}))
+}
+
+async fn get_local_nodes(State(state): State<Arc<GatewayState>>) -> Json<Value> {
+    let now = now_epoch_secs();
+    let nodes: Vec<Value> = state
+        .local_pool
+        .nodes
+        .iter()
+        .map(|node| {
+            let cooldown = node.cooldown_until_epoch.load(Ordering::Acquire);
+            let available = cooldown <= now;
+            json!({
+                "id": node.id,
+                "tier": node.tier,
+                "endpoint": node.endpoint_url,
+                "model": node.model_name,
+                "max_concurrency": node.max_concurrency,
+                "in_flight": node.in_flight.load(Ordering::Acquire),
+                "available": available,
+                "cooldown_until": (!available).then_some(cooldown),
+                "total_requests": node.total_requests.load(Ordering::Acquire),
+                "total_failures": node.total_failures.load(Ordering::Acquire),
+                "last_latency_ms": node.last_latency_ms.load(Ordering::Acquire),
+            })
+        })
+        .collect();
+    Json(json!({
+        "sampled_at": now,
+        "nodes": nodes
+    }))
 }
 
 async fn post_via_curl(
@@ -841,11 +1173,12 @@ async fn try_invoke_chamber(
             std::env::var("OLLAMA_URL").unwrap_or_else(|_| chamber.endpoint_url.clone());
         let ollama_model = non_empty_env("OLLAMA_MODEL")
             .unwrap_or_else(|| chamber.model_name.clone());
+        let keep_alive = non_empty_env("OLLAMA_KEEP_ALIVE").unwrap_or_else(|| "10m".to_string());
         let ollama_body = json!({
             "model": ollama_model,
             "messages": flat_messages,
             "stream": false,
-            "keep_alive": "30m",
+            "keep_alive": keep_alive,
             "options": {
                 "num_predict": payload.max_tokens.unwrap_or(360),
                 "temperature": payload.temperature.unwrap_or(0.35),
@@ -920,11 +1253,246 @@ async fn try_invoke_chamber(
     .await
 }
 
+async fn invoke_local_node(
+    node: &LocalNode,
+    flat_messages: &[Value],
+    max_tokens: usize,
+    temperature: f32,
+    local_hop: u8,
+) -> Result<String, String> {
+    match node.kind {
+        LocalNodeKind::OllamaGpu => {
+            let keep_alive =
+                non_empty_env("OLLAMA_KEEP_ALIVE").unwrap_or_else(|| "10m".to_string());
+            let body = json!({
+                "model": node.model_name,
+                "messages": flat_messages,
+                "stream": false,
+                "keep_alive": keep_alive,
+                "options": {
+                    "num_predict": max_tokens,
+                    "temperature": temperature,
+                }
+            });
+            let (code, resp_body) =
+                post_via_curl_timeout(&node.endpoint_url, &[], &body.to_string(), 45).await?;
+            if code == 200 {
+                let v: Value = serde_json::from_str(&resp_body)
+                    .map_err(|e| format!("Invalid Ollama JSON: {e}"))?;
+                if let Some(text) = v["message"]["content"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    return Ok(text);
+                }
+                return Err("Ollama response missing message.content".to_string());
+            }
+            Err(format!("status={code}: {resp_body}"))
+        }
+        LocalNodeKind::RustCpu => {
+            let body = json!({
+                "model": node.model_name,
+                "messages": flat_messages,
+                "stream": false,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+            });
+            let (code, resp_body) =
+                post_via_curl_timeout(&node.endpoint_url, &[], &body.to_string(), 60).await?;
+            if code == 200 {
+                let v: Value = serde_json::from_str(&resp_body)
+                    .map_err(|e| format!("Invalid Rust CPU JSON: {e}"))?;
+                if let Some(text) = v["choices"][0]["message"]["content"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    return Ok(text);
+                }
+                return Err("Local Rust runtime response missing choices[0].message.content".to_string());
+            }
+            Err(format!("status={code}: {resp_body}"))
+        }
+        LocalNodeKind::LanEdge | LocalNodeKind::LanGpu => {
+            let body = json!({
+                "model": node.model_name,
+                "messages": flat_messages,
+                "stream": false,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+            });
+            let headers = [(
+                "X-Kuroshio-Local-Hop",
+                local_hop.saturating_add(1).to_string(),
+            )];
+            let timeout_secs = if node.kind == LocalNodeKind::LanGpu { 45 } else { 30 };
+            let (code, resp_body) =
+                post_via_curl_timeout(&node.endpoint_url, &headers, &body.to_string(), timeout_secs)
+                    .await?;
+            if code == 200 {
+                let v: Value = serde_json::from_str(&resp_body)
+                    .map_err(|e| format!("Invalid LAN peer JSON: {e}"))?;
+                if let Some(text) = v["choices"][0]["message"]["content"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    return Ok(text);
+                }
+                return Err("LAN peer node response missing choices[0].message.content".to_string());
+            }
+            Err(format!("status={code}: {resp_body}"))
+        }
+    }
+}
+
+async fn dispatch_local_tier(
+    state: &GatewayState,
+    req_model: &str,
+    payload: &ChatCompletionRequest,
+    local_hop: u8,
+) -> ChatCompletionResponse {
+    let flat_messages: Vec<Value> = payload
+        .messages
+        .iter()
+        .map(|m| json!({ "role": m.role, "content": content_to_plain_text(&m.content) }))
+        .collect();
+    let prompt_chars: usize = flat_messages
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .map(str::len)
+        .sum();
+    let max_tokens = payload.max_tokens.unwrap_or(360);
+    let temperature = payload.temperature.unwrap_or(0.35);
+    let now = now_epoch_secs();
+
+    let candidates = select_local_candidates(
+        &state.local_pool,
+        req_model,
+        prompt_chars,
+        max_tokens,
+        local_hop,
+        now,
+    );
+
+    for idx in candidates {
+        let node = &state.local_pool.nodes[idx];
+        node.in_flight.fetch_add(1, Ordering::AcqRel);
+        let _guard = InFlightGuard(&node.in_flight);
+        node.total_requests.fetch_add(1, Ordering::AcqRel);
+        let started = Instant::now();
+
+        match invoke_local_node(node, &flat_messages, max_tokens, temperature, local_hop).await {
+            Ok(answer) => {
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                node.last_latency_ms.store(elapsed_ms, Ordering::Release);
+                node.cooldown_until_epoch.store(0, Ordering::Release);
+
+                let chamber_used = match req_model {
+                    "kuroshio-local" => {
+                        if node.kind == LocalNodeKind::RustCpu {
+                            "kuroshio_rust_local".to_string()
+                        } else {
+                            format!("kuroshio_local_failover_{}", node.id)
+                        }
+                    }
+                    "kuroshio-gpu" => {
+                        if node.kind == LocalNodeKind::LanGpu {
+                            "kuroshio_gpu_lan".to_string()
+                        } else {
+                            "kuroshio_gpu_local".to_string()
+                        }
+                    }
+                    "kuroshio-edge" => {
+                        if node.kind == LocalNodeKind::LanEdge {
+                            "kuroshio_edge_lan".to_string()
+                        } else if node.tier == "edge" {
+                            "kuroshio_edge_local".to_string()
+                        } else {
+                            "kuroshio_edge_local_fallback".to_string()
+                        }
+                    }
+                    "kuroshio-cluster-local" => format!("kuroshio_cluster_{}", node.id),
+                    _ => format!("kuroshio_local_{}", node.id),
+                };
+
+                return ChatCompletionResponse {
+                    id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+                    object: "chat.completion".to_string(),
+                    model: req_model.to_string(),
+                    chamber_used,
+                    usage: None,
+                    choices: vec![ChatCompletionChoice {
+                        index: 0,
+                        message: ChatMessageResp {
+                            role: "assistant".to_string(),
+                            content: answer,
+                        },
+                        finish_reason: "stop".to_string(),
+                    }],
+                };
+            }
+            Err(error) => {
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                node.last_latency_ms.store(elapsed_ms, Ordering::Release);
+                node.total_failures.fetch_add(1, Ordering::AcqRel);
+                node.cooldown_until_epoch
+                    .store(now_epoch_secs().saturating_add(30), Ordering::Release);
+                warn!(
+                    "[AI Revolver] Local node '{}' ({}) failed for '{}': {}",
+                    node.id, node.tier, req_model, error
+                );
+            }
+        }
+    }
+
+    let (chamber_used, content) = match req_model {
+        "kuroshio-gpu" => (
+            "kuroshio_gpu_local_unavailable",
+            "The local GPU model is unavailable. This request was not sent to another provider.",
+        ),
+        "kuroshio-edge" => (
+            "kuroshio_edge_unavailable",
+            "No local LAN edge model node answered. This request was not sent to another provider.",
+        ),
+        "kuroshio-cluster-local" => (
+            "kuroshio_cluster_local_unavailable",
+            "All local cluster LLM nodes are unavailable. This request was not sent to another provider.",
+        ),
+        _ => (
+            "kuroshio_rust_local_unavailable",
+            "The local Rust model is unavailable. This request was not sent to another provider.",
+        ),
+    };
+
+    ChatCompletionResponse {
+        id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+        object: "chat.completion".to_string(),
+        model: req_model.to_string(),
+        chamber_used: chamber_used.to_string(),
+        usage: None,
+        choices: vec![ChatCompletionChoice {
+            index: 0,
+            message: ChatMessageResp {
+                role: "assistant".to_string(),
+                content: content.to_string(),
+            },
+            finish_reason: "stop".to_string(),
+        }],
+    }
+}
+
 async fn resolve_non_streaming(
     state: &GatewayState,
     payload: &ChatCompletionRequest,
+    local_hop: u8,
 ) -> ChatCompletionResponse {
     let req_model = payload.model.as_deref().unwrap_or("").trim();
+
+    if is_local_tier_model(req_model) {
+        return dispatch_local_tier(state, req_model, payload, local_hop).await;
+    }
 
     // Direct Gemini 4 Interactions API v1 routing when requested
     if req_model.starts_with("gemini-") {
@@ -1142,7 +1710,11 @@ async fn resolve_non_streaming(
     for _ in 0..max_attempts {
         let fire_result: RevolverFireResult = {
             let mut rev = state.revolver.lock().await;
-            rev.spin_and_fire(now)
+            if let Some(ref w) = payload.chamber_weights {
+                rev.spin_and_fire_weighted(w, now)
+            } else {
+                rev.spin_and_fire(now)
+            }
         };
         let slot_id = fire_result.chamber.slot_id.clone();
         info!(
@@ -1422,8 +1994,15 @@ async fn try_stream_openai_sse(
 
 async fn post_chat_completion(
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
     Json(payload): Json<ChatCompletionRequest>,
 ) -> Response {
+    let local_hop: u8 = headers
+        .get("x-kuroshio-local-hop")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .unwrap_or(0);
+
     if payload.stream == Some(true) {
         let (tx, rx) = mpsc::channel::<String>(64);
         let state_clone = Arc::clone(&state);
@@ -1442,7 +2021,7 @@ async fn post_chat_completion(
             };
 
             if !streamed {
-                let resp = resolve_non_streaming(&state_clone, &payload).await;
+                let resp = resolve_non_streaming(&state_clone, &payload, local_hop).await;
                 let text = resp
                     .choices
                     .first()
@@ -1475,7 +2054,7 @@ async fn post_chat_completion(
             .into_response();
     }
 
-    let resp = resolve_non_streaming(&state, &payload).await;
+    let resp = resolve_non_streaming(&state, &payload, local_hop).await;
     (StatusCode::OK, Json(resp)).into_response()
 }
 
@@ -1523,6 +2102,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = Arc::new(GatewayState {
         revolver: Mutex::new(revolver),
         xai_usage: Mutex::new(XaiUsageTotals::default()),
+        local_pool: LocalNodePool::from_env(),
     });
 
     let app = Router::new()
@@ -1530,6 +2110,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/v1/health", get(get_health))
         .route("/v1/models", get(get_models))
         .route("/v1/budgets", get(get_budgets))
+        .route("/v1/local/nodes", get(get_local_nodes))
         .route("/v1/chat/completions", post(post_chat_completion))
         .route("/chat/completions", post(post_chat_completion))
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
@@ -1645,6 +2226,7 @@ mod tests {
             max_tokens: Some(256),
             temperature: Some(0.2),
             thinking_level: None,
+            chamber_weights: None,
         };
         let body = build_xai_responses_body(&request, "grok-4.7");
         assert_eq!(body["model"], "grok-4.7");
@@ -1692,5 +2274,186 @@ mod tests {
         );
         assert_eq!(strip_hf_direct_model("hf:   "), None);
         assert_eq!(strip_hf_direct_model("revolver-auto"), None);
+    }
+
+    fn make_test_pool() -> LocalNodePool {
+        LocalNodePool {
+            nodes: vec![
+                LocalNode::new(
+                    "workstation_gpu",
+                    "gpu",
+                    LocalNodeKind::OllamaGpu,
+                    "http://127.0.0.1:11434/api/chat",
+                    "qwen2.5:1.5b",
+                    2,
+                ),
+                LocalNode::new(
+                    "workstation_cpu",
+                    "cpu",
+                    LocalNodeKind::RustCpu,
+                    "http://127.0.0.1:1235/v1/chat/completions",
+                    "default",
+                    1,
+                ),
+                LocalNode::new(
+                    "screen_pi_edge",
+                    "edge",
+                    LocalNodeKind::LanEdge,
+                    "http://10.0.0.60:8084/v1/chat/completions",
+                    "kuroshio-local",
+                    1,
+                ),
+            ],
+        }
+    }
+
+    #[test]
+    fn test_kuroshio_local_prefers_cpu_and_fails_over_when_saturated_or_cooled() {
+        let pool = make_test_pool();
+        let now = 1_000;
+
+        // Idle: CPU primary first, then GPU, then Edge
+        let order: Vec<&str> = select_local_candidates(&pool, "kuroshio-local", 50, 64, 0, now)
+            .into_iter()
+            .map(|i| pool.nodes[i].id.as_str())
+            .collect();
+        assert_eq!(order, vec!["workstation_cpu", "workstation_gpu", "screen_pi_edge"]);
+
+        // CPU saturated -> spills over to GPU and Edge before saturated CPU
+        pool.nodes[1].in_flight.store(1, Ordering::Release);
+        let saturated_order: Vec<&str> =
+            select_local_candidates(&pool, "kuroshio-local", 50, 64, 0, now)
+                .into_iter()
+                .map(|i| pool.nodes[i].id.as_str())
+                .collect();
+        assert_eq!(
+            saturated_order,
+            vec!["workstation_gpu", "screen_pi_edge", "workstation_cpu"]
+        );
+
+        // CPU cooled down -> excluded in favor of GPU and Edge
+        pool.nodes[1].in_flight.store(0, Ordering::Release);
+        pool.nodes[1].cooldown_until_epoch.store(now + 30, Ordering::Release);
+        let cooled_order: Vec<&str> =
+            select_local_candidates(&pool, "kuroshio-local", 50, 64, 0, now)
+                .into_iter()
+                .map(|i| pool.nodes[i].id.as_str())
+                .collect();
+        assert_eq!(cooled_order, vec!["workstation_gpu", "screen_pi_edge"]);
+    }
+
+    #[test]
+    fn test_cluster_local_tier_routing_and_gpu_spillover() {
+        let pool = make_test_pool();
+        let now = 2_000;
+
+        // Lightweight prompt -> edge first, then gpu, then cpu
+        let light: Vec<&str> =
+            select_local_candidates(&pool, "kuroshio-cluster-local", 120, 64, 0, now)
+                .into_iter()
+                .map(|i| pool.nodes[i].id.as_str())
+                .collect();
+        assert_eq!(light, vec!["screen_pi_edge", "workstation_gpu", "workstation_cpu"]);
+
+        // Heavy prompt -> gpu first, then cpu, then edge
+        let heavy: Vec<&str> =
+            select_local_candidates(&pool, "kuroshio-cluster-local", 600, 256, 0, now)
+                .into_iter()
+                .map(|i| pool.nodes[i].id.as_str())
+                .collect();
+        assert_eq!(heavy, vec!["workstation_gpu", "workstation_cpu", "screen_pi_edge"]);
+
+        // Heavy prompt with GPU at max concurrency -> spills to cpu, then edge, then saturated gpu
+        pool.nodes[0].in_flight.store(2, Ordering::Release);
+        let spill: Vec<&str> =
+            select_local_candidates(&pool, "kuroshio-cluster-local", 600, 256, 0, now)
+                .into_iter()
+                .map(|i| pool.nodes[i].id.as_str())
+                .collect();
+        assert_eq!(spill, vec!["workstation_cpu", "screen_pi_edge", "workstation_gpu"]);
+    }
+
+    #[test]
+    fn test_local_hop_prevents_lan_edge_loops_and_gpu_is_strict() {
+        let pool = make_test_pool();
+        let now = 3_000;
+
+        let hopped: Vec<&str> =
+            select_local_candidates(&pool, "kuroshio-cluster-local", 50, 32, 1, now)
+                .into_iter()
+                .map(|i| pool.nodes[i].id.as_str())
+                .collect();
+        assert!(!hopped.contains(&"screen_pi_edge"));
+        assert_eq!(hopped, vec!["workstation_gpu", "workstation_cpu"]);
+
+        let gpu_only: Vec<&str> = select_local_candidates(&pool, "kuroshio-gpu", 50, 32, 0, now)
+            .into_iter()
+            .map(|i| pool.nodes[i].id.as_str())
+            .collect();
+        assert_eq!(gpu_only, vec!["workstation_gpu"]);
+
+        let edge_order: Vec<&str> = select_local_candidates(&pool, "kuroshio-edge", 50, 32, 0, now)
+            .into_iter()
+            .map(|i| pool.nodes[i].id.as_str())
+            .collect();
+        assert_eq!(edge_order, vec!["screen_pi_edge", "workstation_cpu"]);
+    }
+
+    #[test]
+    fn test_screen_pi_role_offloads_heavy_to_lan_gpu_and_blocks_hop_loop() {
+        let pool = LocalNodePool {
+            nodes: vec![
+                LocalNode::new(
+                    "screen_pi_local",
+                    "edge",
+                    LocalNodeKind::RustCpu,
+                    "http://127.0.0.1:1235/v1/chat/completions",
+                    "default",
+                    1,
+                ),
+                LocalNode::new(
+                    "lan_upstream_gpu",
+                    "gpu",
+                    LocalNodeKind::LanGpu,
+                    "http://10.0.0.237:8084/v1/chat/completions",
+                    "kuroshio-gpu",
+                    2,
+                ),
+            ],
+        };
+        let now = 4_000;
+
+        let light: Vec<&str> =
+            select_local_candidates(&pool, "kuroshio-cluster-local", 100, 64, 0, now)
+                .into_iter()
+                .map(|i| pool.nodes[i].id.as_str())
+                .collect();
+        assert_eq!(light, vec!["screen_pi_local", "lan_upstream_gpu"]);
+
+        let heavy: Vec<&str> =
+            select_local_candidates(&pool, "kuroshio-cluster-local", 100, 256, 0, now)
+                .into_iter()
+                .map(|i| pool.nodes[i].id.as_str())
+                .collect();
+        assert_eq!(heavy, vec!["lan_upstream_gpu", "screen_pi_local"]);
+
+        let hopped_local: Vec<&str> =
+            select_local_candidates(&pool, "kuroshio-local", 100, 64, 1, now)
+                .into_iter()
+                .map(|i| pool.nodes[i].id.as_str())
+                .collect();
+        assert_eq!(hopped_local, vec!["screen_pi_local"]);
+
+        let gpu_hop0: Vec<&str> = select_local_candidates(&pool, "kuroshio-gpu", 50, 32, 0, now)
+            .into_iter()
+            .map(|i| pool.nodes[i].id.as_str())
+            .collect();
+        assert_eq!(gpu_hop0, vec!["lan_upstream_gpu"]);
+
+        let gpu_hop1: Vec<&str> = select_local_candidates(&pool, "kuroshio-gpu", 50, 32, 1, now)
+            .into_iter()
+            .map(|i| pool.nodes[i].id.as_str())
+            .collect();
+        assert!(gpu_hop1.is_empty());
     }
 }
