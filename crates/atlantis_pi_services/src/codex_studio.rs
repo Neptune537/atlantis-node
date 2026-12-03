@@ -13,7 +13,7 @@
 
 use axum::{
     extract::{DefaultBodyLimit, Path as AxumPath, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
         Html,
@@ -1187,9 +1187,24 @@ mod xai_tests {
 }
 
 // Same-origin proxies to home_node (:8081) — NEVER exposes /api/vault/export
-async fn proxy_get_vault_keys() -> Result<Json<Value>, (StatusCode, String)> {
+fn forwarded_vault_token(headers: &HeaderMap) -> Result<Vec<(&'static str, String)>, (StatusCode, String)> {
+    let token = headers.get("x-atlantis-vault-token")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.trim().to_string())
+        .or_else(|| headers.get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().strip_prefix("Bearer "))
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| value.trim().to_string()))
+        .ok_or((StatusCode::UNAUTHORIZED, "Missing vault token".to_string()))?;
+    Ok(vec![("X-Atlantis-Vault-Token", token)])
+}
+
+async fn proxy_get_vault_keys(headers: HeaderMap) -> Result<Json<Value>, (StatusCode, String)> {
+    let vault_headers = forwarded_vault_token(&headers)?;
     let url = format!("{}/api/vault/keys", node_base_url());
-    let (code, raw) = curl_request("GET", &url, &[], None)
+    let (code, raw) = curl_request("GET", &url, &vault_headers, None)
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
     let val: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!([]));
@@ -1203,10 +1218,12 @@ async fn proxy_get_vault_keys() -> Result<Json<Value>, (StatusCode, String)> {
 }
 
 async fn proxy_post_vault_key(
+    headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    let vault_headers = forwarded_vault_token(&headers)?;
     let url = format!("{}/api/vault/keys", node_base_url());
-    let (code, raw) = curl_request("POST", &url, &[], Some(&payload))
+    let (code, raw) = curl_request("POST", &url, &vault_headers, Some(&payload))
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
     if code >= 400 {
@@ -1220,10 +1237,12 @@ async fn proxy_post_vault_key(
 }
 
 async fn proxy_delete_vault_key(
+    headers: HeaderMap,
     AxumPath(key_name): AxumPath<String>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    let vault_headers = forwarded_vault_token(&headers)?;
     let url = format!("{}/api/vault/keys/{}", node_base_url(), key_name);
-    let (code, raw) = curl_request("DELETE", &url, &[], None)
+    let (code, raw) = curl_request("DELETE", &url, &vault_headers, None)
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
     if code >= 400 {

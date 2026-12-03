@@ -888,14 +888,27 @@ fn extract_vault_token(headers: &HeaderMap) -> Option<String> {
 // Vault API Handlers for Cluster Network Secret Store
 async fn get_vault_keys(
     State(state): State<Arc<AppState>>,
-) -> Json<Vec<home_node::network_vault::VaultKeyEntry>> {
-    Json(state.key_vault.list_masked())
+    headers: HeaderMap,
+) -> Result<Json<Vec<home_node::network_vault::VaultKeyEntry>>, (StatusCode, String)> {
+    require_vault_token(&state, &headers)?;
+    Ok(Json(state.key_vault.list_masked()))
+}
+
+fn require_vault_token(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
+    let candidate = extract_vault_token(headers).unwrap_or_default();
+    if state.key_vault.verify_cluster_token(&candidate) {
+        Ok(())
+    } else {
+        Err((StatusCode::UNAUTHORIZED, "Invalid or missing X-Atlantis-Vault-Token".to_string()))
+    }
 }
 
 async fn post_set_vault_key(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(payload): Json<home_node::network_vault::SetKeyRequest>,
 ) -> Result<Json<home_node::network_vault::VaultKeyEntry>, (StatusCode, String)> {
+    require_vault_token(&state, &headers)?;
     state
         .key_vault
         .set_key(payload)
@@ -905,8 +918,10 @@ async fn post_set_vault_key(
 
 async fn delete_vault_key(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(key_name): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    require_vault_token(&state, &headers)?;
     let deleted = state
         .key_vault
         .delete_key(&key_name)
