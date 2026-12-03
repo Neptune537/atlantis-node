@@ -74,12 +74,64 @@ pub struct ChatMessageResp {
     pub content: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevolverTier {
+    Local,
+    Free,
+    Paid,
+}
+
+impl RevolverTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RevolverTier::Local => "local",
+            RevolverTier::Free => "free",
+            RevolverTier::Paid => "paid",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "local" | "ollama" | "light" | "tier:local" | "kuroshio-light" => {
+                Some(RevolverTier::Local)
+            }
+            "free" | "default" | "normal" | "tier:free" | "kuroshio-normal" => {
+                Some(RevolverTier::Free)
+            }
+            "paid" | "complex" | "heavy" | "tier:paid" | "kuroshio-complex" => {
+                Some(RevolverTier::Paid)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TierUsageBucket {
+    pub requests: u64,
+    pub fallbacks_down: u64,
+    #[serde(default)]
+    pub last_model: Option<String>,
+    #[serde(default)]
+    pub last_chamber: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TierUsageTotals {
+    pub local: TierUsageBucket,
+    pub free: TierUsageBucket,
+    pub paid: TierUsageBucket,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatCompletionResponse {
     pub id: String,
     pub object: String,
     pub model: String,
     pub chamber_used: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tier_used: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Value>,
     pub choices: Vec<ChatCompletionChoice>,
@@ -92,11 +144,16 @@ pub struct RevolverHealthResponse {
     pub total_chambers: usize,
     pub is_gemini_fallback: bool,
     pub chambers: Vec<(String, ChamberStatus, u32, u32, bool)>,
+    pub tier_policy: Value,
+    pub tier_usage: TierUsageTotals,
 }
 
 struct GatewayState {
     revolver: Mutex<AiModelRevolver>,
     xai_usage: Mutex<XaiUsageTotals>,
+    tier_usage: Mutex<TierUsageTotals>,
+    openai_cooldown_until: AtomicU64,
+    xai_cooldown_until: AtomicU64,
     local_pool: LocalNodePool,
 }
 
@@ -416,39 +473,30 @@ async fn record_xai_usage(state: &GatewayState, usage: Option<&Value>) {
 }
 
 const GEMINI_FREE_TIER_MODELS: &[&str] = &[
-    "gemini-3.8-flash",
-    "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
-    "gemini-4-hydrogen",
     "gemini-2.5-flash-lite",
+    "gemini-4-hydrogen",
 ];
 
 fn normalize_gemini_model(model: &str) -> String {
     let m = model.trim();
     match m {
-        "" => "gemini-3.8-flash".to_string(),
+        "" => "gemini-3.5-flash-lite".to_string(),
         "gemini-2.5-flash-lite" => "gemini-2.5-flash-lite".to_string(),
-        "gemini-2.5-flash" => {
+        "gemini-2.5-flash" | "gemini-3.5-flash" | "gemini-3.6-flash" | "gemini-3.8-flash" => {
+            warn!(
+                "[AI Revolver] Deprecated/retired model '{}' requested; substituting 'gemini-3.5-flash-lite'",
+                m
+            );
+            "gemini-3.5-flash-lite".to_string()
+        }
+        _ if m.starts_with("gemini-2.") || m.starts_with("gemini-1.") => {
             warn!(
                 "[AI Revolver] Deprecated model '{}' requested; substituting 'gemini-3.5-flash-lite'",
                 m
             );
             "gemini-3.5-flash-lite".to_string()
-        }
-        "gemini-3.5-flash" => {
-            warn!(
-                "[AI Revolver] Deprecated model '{}' requested; substituting 'gemini-3.6-flash'",
-                m
-            );
-            "gemini-3.6-flash".to_string()
-        }
-        _ if m.starts_with("gemini-2.") || m.starts_with("gemini-1.") => {
-            warn!(
-                "[AI Revolver] Deprecated model '{}' requested; substituting 'gemini-3.8-flash'",
-                m
-            );
-            "gemini-3.8-flash".to_string()
         }
         _ => m.to_string(),
     }
@@ -533,7 +581,7 @@ fn strip_hf_direct_model(model: &str) -> Option<&str> {
     None
 }
 
-async fn fetch_key_from_vault(key_name: &str) -> Option<String> {
+async fn fetch_all_vault_keys() -> Option<serde_json::Map<String, Value>> {
     let vault_url = std::env::var("ATLANTIS_VAULT_URL")
         .unwrap_or_else(|_| "http://127.0.0.1:8081/api/vault/export".to_string());
     let mut cmd = Command::new("curl");
@@ -545,20 +593,195 @@ async fn fetch_key_from_vault(key_name: &str) -> Option<String> {
     cmd.arg(&vault_url)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Ok(child) = cmd.spawn() {
-        if let Ok(output) = child.wait_with_output().await {
-            if output.status.success() {
-                if let Ok(v) = serde_json::from_slice::<Value>(&output.stdout) {
-                    if let Some(key_val) = v["keys"][key_name].as_str() {
-                        if !key_val.trim().is_empty() {
-                            return Some(key_val.trim().to_string());
-                        }
-                    }
-                }
+    let child = cmd.spawn().ok()?;
+    let output = child.wait_with_output().await.ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(&output.stdout).ok()?;
+    v.get("keys")?.as_object().cloned()
+}
+
+async fn fetch_key_from_vault(key_name: &str) -> Option<String> {
+    let keys = fetch_all_vault_keys().await?;
+    keys.get(key_name)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn hf_cache_token_exists() -> bool {
+    let Ok(home) = std::env::var("HOME") else {
+        return false;
+    };
+    let token_path = format!("{}/.cache/huggingface/token", home.trim_end_matches('/'));
+    std::fs::read_to_string(&token_path)
+        .ok()
+        .is_some_and(|raw| !raw.trim().is_empty())
+}
+
+fn sync_revolver_chamber_config<F>(
+    revolver: &mut AiModelRevolver,
+    env_present: F,
+    vault_keys: Option<&serde_json::Map<String, Value>>,
+    hf_cache_present: bool,
+) where
+    F: Fn(&str) -> bool,
+{
+    let has_key = |name: &str| -> bool {
+        if env_present(name) {
+            return true;
+        }
+        vault_keys
+            .and_then(|map| map.get(name))
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+
+    for chamber in revolver
+        .chambers
+        .iter_mut()
+        .chain(std::iter::once(&mut revolver.gemini_fallback))
+    {
+        let configured = match chamber.slot_id.as_str() {
+            "ollama_local" => true,
+            "hf_router" => {
+                has_key("HF_TOKEN") || has_key("HUGGINGFACE_API_KEY") || hf_cache_present
+            }
+            "cloudflare_llama" => {
+                has_key("CLOUDFLARE_API_TOKEN") && has_key("CLOUDFLARE_ACCOUNT_ID")
+            }
+            _ => match chamber.api_key_env_var.as_deref() {
+                Some(env_name) => has_key(env_name),
+                None => true,
+            },
+        };
+
+        if !configured {
+            chamber.status = ChamberStatus::Unconfigured;
+            chamber.cooldown_until_epoch = 0;
+        } else if chamber.status == ChamberStatus::Unconfigured {
+            chamber.status = ChamberStatus::Ready;
+        }
+    }
+}
+
+async fn refresh_revolver_config(revolver: &mut AiModelRevolver) {
+    let vault_keys = fetch_all_vault_keys().await;
+    let hf_cache = hf_cache_token_exists();
+    sync_revolver_chamber_config(
+        revolver,
+        |name| non_empty_env(name).is_some(),
+        vault_keys.as_ref(),
+        hf_cache,
+    );
+}
+
+async fn refresh_gateway_chamber_config(state: &GatewayState) {
+    let vault_keys = fetch_all_vault_keys().await;
+    let hf_cache = hf_cache_token_exists();
+    let mut rev = state.revolver.lock().await;
+    sync_revolver_chamber_config(
+        &mut rev,
+        |name| non_empty_env(name).is_some(),
+        vault_keys.as_ref(),
+        hf_cache,
+    );
+}
+
+async fn record_tier_usage(
+    state: &GatewayState,
+    tier: RevolverTier,
+    model: &str,
+    chamber: &str,
+    fell_back_down: bool,
+) {
+    let mut totals = state.tier_usage.lock().await;
+    let bucket = match tier {
+        RevolverTier::Local => &mut totals.local,
+        RevolverTier::Free => &mut totals.free,
+        RevolverTier::Paid => &mut totals.paid,
+    };
+    bucket.requests = bucket.requests.saturating_add(1);
+    if fell_back_down {
+        bucket.fallbacks_down = bucket.fallbacks_down.saturating_add(1);
+    }
+    bucket.last_model = Some(model.to_string());
+    bucket.last_chamber = Some(chamber.to_string());
+}
+
+fn revolver_tier_policy_json() -> Value {
+    json!({
+        "default_tier": "free",
+        "prefer_local_for_light": true,
+        "paid_complex_only": true,
+        "downward_fallback_only": true,
+        "chains": {
+            "local": ["local", "free_if_light_and_non_strict"],
+            "free": ["free", "local"],
+            "paid": ["paid", "free", "local"]
+        }
+    })
+}
+
+fn classify_revolver_tier(
+    tier_header: Option<&str>,
+    req_model: &str,
+    payload: &ChatCompletionRequest,
+) -> (RevolverTier, bool) {
+    if let Some(raw) = tier_header {
+        if let Some(tier) = RevolverTier::parse(raw) {
+            return (tier, tier == RevolverTier::Local);
+        }
+    }
+    if let Some(tier) = RevolverTier::parse(req_model) {
+        return (tier, tier == RevolverTier::Local);
+    }
+    // Heuristic for untagged `revolver-auto` / `auto` / empty:
+    // short status/chatter prefers local, normal work defaults to free, NEVER silently paid.
+    let combined: String = payload
+        .messages
+        .iter()
+        .filter(|m| m.role == "user")
+        .map(|m| content_to_plain_text(&m.content))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let trimmed = combined.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let complex_markers = [
+        "deep audit",
+        "architect",
+        "multi-step",
+        "refactor",
+        "root cause",
+        "debug ",
+        "security audit",
+        "synthesize",
+    ];
+    let has_complex = complex_markers.iter().any(|m| lower.contains(m));
+    let light_markers = ["status", "ping", "health", "heartbeat", "confirm", "brief", "quick"];
+    if !has_complex
+        && trimmed.len() < 140
+        && (trimmed.len() < 64 || light_markers.iter().any(|m| lower.contains(m)))
+    {
+        return (RevolverTier::Local, false);
+    }
+    (RevolverTier::Free, false)
+}
+
+fn tier_fallback_chain(tier: RevolverTier, strict_local: bool) -> Vec<RevolverTier> {
+    match tier {
+        RevolverTier::Paid => vec![RevolverTier::Paid, RevolverTier::Free, RevolverTier::Local],
+        RevolverTier::Free => vec![RevolverTier::Free, RevolverTier::Local],
+        RevolverTier::Local => {
+            if strict_local {
+                vec![RevolverTier::Local]
+            } else {
+                vec![RevolverTier::Local, RevolverTier::Free]
             }
         }
     }
-    None
 }
 
 async fn get_health(State(state): State<Arc<GatewayState>>) -> Json<RevolverHealthResponse> {
@@ -567,14 +790,23 @@ async fn get_health(State(state): State<Arc<GatewayState>>) -> Json<RevolverHeal
         .unwrap_or_default()
         .as_secs();
 
+    refresh_gateway_chamber_config(&state).await;
+
     let mut rev = state.revolver.lock().await;
     let summary = rev.status_summary(now);
     let total = rev.chambers.len();
-    let current_slot = rev
-        .chambers
-        .get(rev.current_cylinder_index)
-        .map(|c| c.slot_id.clone())
+    let current_slot = summary
+        .iter()
+        .find(|(_, status, _, _, avail)| *avail && *status == ChamberStatus::Ready)
+        .map(|(slot_id, ..)| slot_id.clone())
+        .or_else(|| {
+            rev.chambers
+                .get(rev.current_cylinder_index)
+                .map(|c| c.slot_id.clone())
+        })
         .unwrap_or_else(|| "gemini_free_tier".to_string());
+    drop(rev);
+    let tier_usage = state.tier_usage.lock().await.clone();
 
     Json(RevolverHealthResponse {
         status: "ok".to_string(),
@@ -582,6 +814,8 @@ async fn get_health(State(state): State<Arc<GatewayState>>) -> Json<RevolverHeal
         total_chambers: total,
         is_gemini_fallback: false,
         chambers: summary,
+        tier_policy: revolver_tier_policy_json(),
+        tier_usage,
     })
 }
 
@@ -608,6 +842,9 @@ async fn get_models() -> Json<Value> {
         (hf_model, "huggingface"),
         ("Qwen/Qwen3-Coder-30B-A3B-Instruct:cheapest".to_string(), "huggingface"),
         ("revolver-auto".to_string(), "kuroshio-revolver"),
+        ("tier:local".to_string(), "kuroshio-tier-local"),
+        ("tier:free".to_string(), "kuroshio-tier-free"),
+        ("tier:paid".to_string(), "kuroshio-tier-paid"),
         ("kuroshio-cluster-local".to_string(), "kuroshio-local-cluster"),
         ("kuroshio-gpu".to_string(), "kuroshio-vulkan-gpu"),
         ("kuroshio-local".to_string(), "kuroshio-rust-local"),
@@ -634,6 +871,7 @@ async fn get_budgets(State(state): State<Arc<GatewayState>>) -> Json<Value> {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
+    refresh_gateway_chamber_config(&state).await;
     let rev = state.revolver.lock().await;
     let entries: Vec<_> = rev.chambers.iter().chain(std::iter::once(&rev.gemini_fallback))
         .map(|chamber| {
@@ -667,7 +905,15 @@ async fn get_budgets(State(state): State<Arc<GatewayState>>) -> Json<Value> {
         "billed_cost_usd": xai.billed_cost_ticks as f64 / 10_000_000_000.0,
         "external_remaining_quota": "unknown"
     }));
-    Json(json!({"sampled_at":now,"source":"gateway_local_budget","entries":entries}))
+    drop(xai);
+    let tier_usage = state.tier_usage.lock().await.clone();
+    Json(json!({
+        "sampled_at": now,
+        "source": "gateway_local_budget",
+        "tier_policy": revolver_tier_policy_json(),
+        "tier_usage": tier_usage,
+        "entries": entries
+    }))
 }
 
 async fn get_local_nodes(State(state): State<Arc<GatewayState>>) -> Json<Value> {
@@ -1417,11 +1663,13 @@ async fn dispatch_local_tier(
                     _ => format!("kuroshio_local_{}", node.id),
                 };
 
+                record_tier_usage(state, RevolverTier::Local, req_model, &chamber_used, false).await;
                 return ChatCompletionResponse {
                     id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
                     object: "chat.completion".to_string(),
                     model: req_model.to_string(),
                     chamber_used,
+                    tier_used: Some("local".to_string()),
                     usage: None,
                     choices: vec![ChatCompletionChoice {
                         index: 0,
@@ -1471,6 +1719,7 @@ async fn dispatch_local_tier(
         object: "chat.completion".to_string(),
         model: req_model.to_string(),
         chamber_used: chamber_used.to_string(),
+        tier_used: Some("fallback".to_string()),
         usage: None,
         choices: vec![ChatCompletionChoice {
             index: 0,
@@ -1483,10 +1732,203 @@ async fn dispatch_local_tier(
     }
 }
 
+async fn try_local_tier_chamber(
+    state: &GatewayState,
+    payload: &ChatCompletionRequest,
+) -> Option<(String, String, String)> {
+    let ollama_chamber = {
+        let rev = state.revolver.lock().await;
+        rev.chambers
+            .iter()
+            .find(|c| c.slot_id == "ollama_local")
+            .cloned()
+    };
+    if let Some(chamber) = ollama_chamber {
+        match try_invoke_chamber(&chamber, payload).await {
+            Ok((text, used_model)) => {
+                return Some((text, used_model, "ollama_local".to_string()));
+            }
+            Err((code, msg)) => {
+                warn!(
+                    "[AI Revolver] Local tier ollama_local unavailable (status={}): {}",
+                    code, msg
+                );
+            }
+        }
+    }
+    None
+}
+
+async fn try_paid_tier_chambers(
+    state: &GatewayState,
+    payload: &ChatCompletionRequest,
+    now: u64,
+) -> Option<(String, String, String, Option<Value>)> {
+    if state.openai_cooldown_until.load(Ordering::Acquire) <= now {
+        if resolve_key("OPENAI_API_KEY").await.is_some() {
+            match invoke_openai_direct("gpt-4o-mini", payload).await {
+                Ok(text) => {
+                    return Some((
+                        text,
+                        "gpt-4o-mini".to_string(),
+                        "openai_paid".to_string(),
+                        None,
+                    ));
+                }
+                Err((code, msg)) => {
+                    let cd = match code {
+                        401 | 403 => 3_600,
+                        402 | 429 => 3_600,
+                        _ => 120,
+                    };
+                    state
+                        .openai_cooldown_until
+                        .store(now.saturating_add(cd), Ordering::Release);
+                    warn!(
+                        "[AI Revolver] Paid OpenAI failed (status={}), cooling down {}s: {}",
+                        code, cd, msg
+                    );
+                }
+            }
+        }
+    }
+    if state.xai_cooldown_until.load(Ordering::Acquire) <= now {
+        if resolve_key("XAI_API_KEY").await.is_some() {
+            match invoke_xai_responses("grok-4.7", payload).await {
+                Ok((text, usage)) => {
+                    record_xai_usage(state, usage.as_ref()).await;
+                    return Some((
+                        text,
+                        "grok-4.7".to_string(),
+                        "xai_paid".to_string(),
+                        usage,
+                    ));
+                }
+                Err((code, msg)) => {
+                    let cd = match code {
+                        401 | 403 | 402 | 429 => 3_600,
+                        _ => 120,
+                    };
+                    state
+                        .xai_cooldown_until
+                        .store(now.saturating_add(cd), Ordering::Release);
+                    warn!(
+                        "[AI Revolver] Paid xAI failed (status={}), cooling down {}s: {}",
+                        code, cd, msg
+                    );
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn try_free_tier_chambers(
+    state: &GatewayState,
+    payload: &ChatCompletionRequest,
+    now: u64,
+) -> Option<(String, String, String)> {
+    // 1. Try Gemini free-tier models first (fast, reliable default free tier)
+    if let Ok((gemini_text, used_model)) =
+        invoke_gemini_interactions("gemini-3.5-flash-lite", payload).await
+    {
+        return Some((gemini_text, used_model, "gemini_free_tier".to_string()));
+    }
+
+    // 2. Spin revolver cylinder across configured, available non-local free cloud chambers
+    let available_cloud_chambers = {
+        let mut rev = state.revolver.lock().await;
+        let mut count = 0usize;
+        for c in &mut rev.chambers {
+            if c.slot_id != "ollama_local" && c.is_available(now) {
+                count += 1;
+            }
+        }
+        count
+    };
+    for _ in 0..available_cloud_chambers {
+        let fire_result: RevolverFireResult = {
+            let mut rev = state.revolver.lock().await;
+            if let Some(ref w) = payload.chamber_weights {
+                rev.spin_and_fire_weighted(w, now)
+            } else {
+                rev.spin_and_fire(now)
+            }
+        };
+        let slot_id = fire_result.chamber.slot_id.clone();
+        if slot_id == "ollama_local" || fire_result.is_gemini_fallback {
+            let mut rev = state.revolver.lock().await;
+            rev.rollback_chamber_fire(&slot_id);
+            continue;
+        }
+        info!(
+            "[AI Revolver] Free-tier chamber fired: {} ({})",
+            slot_id, fire_result.chamber.model_name
+        );
+
+        match try_invoke_chamber(&fire_result.chamber, payload).await {
+            Ok((reply_content, used_model)) => {
+                return Some((reply_content, used_model, slot_id));
+            }
+            Err((429, msg)) => {
+                warn!(
+                    "[AI Revolver] Chamber {} rate-limited (HTTP 429), placing on 60s cooldown: {}",
+                    slot_id, msg
+                );
+                let mut rev = state.revolver.lock().await;
+                rev.rollback_chamber_fire(&slot_id);
+                rev.trip_chamber(&slot_id, now, 60);
+            }
+            Err((402, msg)) => {
+                warn!(
+                    "[AI Revolver] Chamber {} credit/trial quota exhausted (HTTP 402), placing on 3600s cooldown: {}",
+                    slot_id, msg
+                );
+                let mut rev = state.revolver.lock().await;
+                rev.rollback_chamber_fire(&slot_id);
+                rev.trip_chamber(&slot_id, now, 3600);
+            }
+            Err((0, msg)) if msg.contains("not set") => {
+                warn!(
+                    "[AI Revolver] Chamber {} unconfigured ({}), marking Unconfigured",
+                    slot_id, msg
+                );
+                let mut rev = state.revolver.lock().await;
+                rev.rollback_chamber_fire(&slot_id);
+                rev.set_chamber_status(&slot_id, ChamberStatus::Unconfigured);
+            }
+            Err((401 | 403, msg)) => {
+                let auth_cooldown = std::env::var("AI_REVOLVER_AUTH_COOLDOWN_SECS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .filter(|&v| v > 0)
+                    .unwrap_or(3_600);
+                warn!(
+                    "[AI Revolver] Chamber {} auth failed (401/403), placing on {}s cooldown: {}",
+                    slot_id, auth_cooldown, msg
+                );
+                let mut rev = state.revolver.lock().await;
+                rev.rollback_chamber_fire(&slot_id);
+                rev.trip_chamber(&slot_id, now, auth_cooldown);
+            }
+            Err((code, msg)) => {
+                warn!(
+                    "[AI Revolver] Chamber {} unavailable (status={}): {}",
+                    slot_id, code, msg
+                );
+                let mut rev = state.revolver.lock().await;
+                rev.rollback_chamber_fire(&slot_id);
+            }
+        }
+    }
+    None
+}
+
 async fn resolve_non_streaming(
     state: &GatewayState,
     payload: &ChatCompletionRequest,
     local_hop: u8,
+    tier_header: Option<&str>,
 ) -> ChatCompletionResponse {
     let req_model = payload.model.as_deref().unwrap_or("").trim();
 
@@ -1499,11 +1941,13 @@ async fn resolve_non_streaming(
         let norm_model = normalize_gemini_model(req_model);
         match invoke_gemini_interactions(&norm_model, payload).await {
             Ok((text, used_model)) => {
+                record_tier_usage(state, RevolverTier::Free, &used_model, "gemini_interactions_v1", false).await;
                 return ChatCompletionResponse {
                     id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
                     object: "chat.completion".to_string(),
                     model: used_model,
                     chamber_used: "gemini_interactions_v1".to_string(),
+                    tier_used: Some("free".to_string()),
                     usage: None,
                     choices: vec![ChatCompletionChoice {
                         index: 0,
@@ -1532,11 +1976,13 @@ async fn resolve_non_streaming(
     {
         match invoke_openai_direct(req_model, payload).await {
             Ok(text) => {
+                record_tier_usage(state, RevolverTier::Paid, req_model, "openai_direct", false).await;
                 return ChatCompletionResponse {
                     id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
                     object: "chat.completion".to_string(),
                     model: req_model.to_string(),
                     chamber_used: "openai_direct".to_string(),
+                    tier_used: Some("paid".to_string()),
                     usage: None,
                     choices: vec![ChatCompletionChoice {
                         index: 0,
@@ -1563,11 +2009,13 @@ async fn resolve_non_streaming(
         match invoke_xai_responses(req_model, payload).await {
             Ok((text, usage)) => {
                 record_xai_usage(state, usage.as_ref()).await;
+                record_tier_usage(state, RevolverTier::Paid, req_model, "xai_responses_v1", false).await;
                 return ChatCompletionResponse {
                     id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
                     object: "chat.completion".to_string(),
                     model: req_model.to_string(),
                     chamber_used: "xai_responses_v1".to_string(),
+                    tier_used: Some("paid".to_string()),
                     usage,
                     choices: vec![ChatCompletionChoice {
                         index: 0,
@@ -1589,6 +2037,7 @@ async fn resolve_non_streaming(
                     object: "chat.completion".to_string(),
                     model: req_model.to_string(),
                     chamber_used: "xai_error_no_cross_provider_fallback".to_string(),
+                    tier_used: Some("fallback".to_string()),
                     usage: None,
                     choices: vec![ChatCompletionChoice {
                         index: 0,
@@ -1618,11 +2067,13 @@ async fn resolve_non_streaming(
             .await
             {
                 Ok((text, used_model)) => {
+                    record_tier_usage(state, RevolverTier::Free, &used_model, "nvidia_nim_direct", false).await;
                     return ChatCompletionResponse {
                         id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
                         object: "chat.completion".to_string(),
                         model: used_model,
                         chamber_used: "nvidia_nim_direct".to_string(),
+                        tier_used: Some("free".to_string()),
                         usage: None,
                         choices: vec![ChatCompletionChoice {
                             index: 0,
@@ -1664,11 +2115,13 @@ async fn resolve_non_streaming(
             .await
             {
                 Ok((text, used_model)) => {
+                    record_tier_usage(state, RevolverTier::Free, &used_model, "hf_router_direct", false).await;
                     return ChatCompletionResponse {
                         id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
                         object: "chat.completion".to_string(),
                         model: used_model,
                         chamber_used: "hf_router_direct".to_string(),
+                        tier_used: Some("free".to_string()),
                         usage: None,
                         choices: vec![ChatCompletionChoice {
                             index: 0,
@@ -1695,113 +2148,110 @@ async fn resolve_non_streaming(
         }
     }
 
-    // Spin revolver cylinder across free chambers -> Gemini 4 fallback
+    // Explicit tiered routing with strict downward-only fallback (Paid -> Free -> Local; Free -> Local; Local -> Free for light)
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
+    let (requested_tier, strict_local) = classify_revolver_tier(tier_header, req_model, payload);
+    let chain = tier_fallback_chain(requested_tier, strict_local);
+    info!(
+        "[AI Revolver] Tiered routing: req_model='{}', requested_tier={}, chain={:?}",
+        req_model,
+        requested_tier.as_str(),
+        chain
+    );
 
-    let max_attempts = {
-        let rev = state.revolver.lock().await;
-        rev.chambers.len() + 1
-    };
-
-    let mut last_chamber = None;
-    for _ in 0..max_attempts {
-        let fire_result: RevolverFireResult = {
-            let mut rev = state.revolver.lock().await;
-            if let Some(ref w) = payload.chamber_weights {
-                rev.spin_and_fire_weighted(w, now)
-            } else {
-                rev.spin_and_fire(now)
+    for (idx, tier) in chain.iter().copied().enumerate() {
+        let fell_back_down = idx > 0 && tier != RevolverTier::Paid;
+        match tier {
+            RevolverTier::Paid => {
+                if let Some((text, used_model, chamber, usage)) =
+                    try_paid_tier_chambers(state, payload, now).await
+                {
+                    record_tier_usage(state, RevolverTier::Paid, &used_model, &chamber, false).await;
+                    return ChatCompletionResponse {
+                        id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+                        object: "chat.completion".to_string(),
+                        model: used_model,
+                        chamber_used: chamber,
+                        tier_used: Some("paid".to_string()),
+                        usage,
+                        choices: vec![ChatCompletionChoice {
+                            index: 0,
+                            message: ChatMessageResp {
+                                role: "assistant".to_string(),
+                                content: text,
+                            },
+                            finish_reason: "stop".to_string(),
+                        }],
+                    };
+                }
             }
-        };
-        let slot_id = fire_result.chamber.slot_id.clone();
-        info!(
-            "[AI Revolver] Fired chamber: {} ({})",
-            slot_id, fire_result.chamber.model_name
-        );
-
-        match try_invoke_chamber(&fire_result.chamber, payload).await {
-            Ok((reply_content, used_model)) => {
-                return ChatCompletionResponse {
-                    id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
-                    object: "chat.completion".to_string(),
-                    model: used_model,
-                    chamber_used: slot_id,
-                    usage: None,
-                    choices: vec![ChatCompletionChoice {
-                        index: 0,
-                        message: ChatMessageResp {
-                            role: "assistant".to_string(),
-                            content: reply_content,
-                        },
-                        finish_reason: "stop".to_string(),
-                    }],
-                };
+            RevolverTier::Free => {
+                if let Some((text, used_model, chamber)) =
+                    try_free_tier_chambers(state, payload, now).await
+                {
+                    record_tier_usage(
+                        state,
+                        RevolverTier::Free,
+                        &used_model,
+                        &chamber,
+                        fell_back_down && requested_tier == RevolverTier::Paid,
+                    )
+                    .await;
+                    return ChatCompletionResponse {
+                        id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+                        object: "chat.completion".to_string(),
+                        model: used_model,
+                        chamber_used: chamber,
+                        tier_used: Some("free".to_string()),
+                        usage: None,
+                        choices: vec![ChatCompletionChoice {
+                            index: 0,
+                            message: ChatMessageResp {
+                                role: "assistant".to_string(),
+                                content: text,
+                            },
+                            finish_reason: "stop".to_string(),
+                        }],
+                    };
+                }
             }
-            Err((429, msg)) => {
-                warn!(
-                    "[AI Revolver] Chamber {} rate-limited (HTTP 429), placing on 60s cooldown: {}",
-                    slot_id, msg
-                );
-                let mut rev = state.revolver.lock().await;
-                rev.rollback_chamber_fire(&slot_id);
-                rev.trip_chamber(&slot_id, now, 60);
-                last_chamber = Some(fire_result.chamber);
-            }
-            Err((402, msg)) => {
-                warn!(
-                    "[AI Revolver] Chamber {} credit/trial quota exhausted (HTTP 402), placing on 3600s cooldown: {}",
-                    slot_id, msg
-                );
-                let mut rev = state.revolver.lock().await;
-                rev.rollback_chamber_fire(&slot_id);
-                rev.trip_chamber(&slot_id, now, 3600);
-                last_chamber = Some(fire_result.chamber);
-            }
-            Err((0, msg)) if msg.contains("not set") => {
-                warn!(
-                    "[AI Revolver] Chamber {} unconfigured ({}), placing on 300s cooldown",
-                    slot_id, msg
-                );
-                let mut rev = state.revolver.lock().await;
-                rev.rollback_chamber_fire(&slot_id);
-                rev.trip_chamber(&slot_id, now, 300);
-                last_chamber = Some(fire_result.chamber);
-            }
-            Err((code, msg)) => {
-                warn!(
-                    "[AI Revolver] Chamber {} unavailable (status={}): {}",
-                    slot_id, code, msg
-                );
-                let mut rev = state.revolver.lock().await;
-                rev.rollback_chamber_fire(&slot_id);
-                last_chamber = Some(fire_result.chamber);
+            RevolverTier::Local => {
+                if let Some((text, used_model, chamber)) =
+                    try_local_tier_chamber(state, payload).await
+                {
+                    record_tier_usage(
+                        state,
+                        RevolverTier::Local,
+                        &used_model,
+                        &chamber,
+                        fell_back_down,
+                    )
+                    .await;
+                    return ChatCompletionResponse {
+                        id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+                        object: "chat.completion".to_string(),
+                        model: used_model,
+                        chamber_used: chamber,
+                        tier_used: Some("local".to_string()),
+                        usage: None,
+                        choices: vec![ChatCompletionChoice {
+                            index: 0,
+                            message: ChatMessageResp {
+                                role: "assistant".to_string(),
+                                content: text,
+                            },
+                            finish_reason: "stop".to_string(),
+                        }],
+                    };
+                }
             }
         }
     }
 
-    // Persistent Google Gemini Free Tier fallback when free-tier chambers are unconfigured or exhausted (Rule 1.4)
-    if let Ok((gemini_text, used_model)) = invoke_gemini_interactions("gemini-3.8-flash", payload).await {
-        return ChatCompletionResponse {
-            id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
-            object: "chat.completion".to_string(),
-            model: used_model,
-            chamber_used: "gemini_free_tier".to_string(),
-            usage: None,
-            choices: vec![ChatCompletionChoice {
-                index: 0,
-                message: ChatMessageResp {
-                    role: "assistant".to_string(),
-                    content: gemini_text,
-                },
-                finish_reason: "stop".to_string(),
-            }],
-        };
-    }
-
-    let fallback = last_chamber.unwrap_or_else(|| AiModelRevolver::default().gemini_fallback);
+    let fallback = AiModelRevolver::default().gemini_fallback;
     let prompt_preview = payload
         .messages
         .last()
@@ -1819,6 +2269,7 @@ async fn resolve_non_streaming(
         object: "chat.completion".to_string(),
         model: fallback.model_name,
         chamber_used: format!("{}_offline_fallback", fallback.slot_id),
+        tier_used: Some("fallback".to_string()),
         usage: None,
         choices: vec![ChatCompletionChoice {
             index: 0,
@@ -2002,10 +2453,16 @@ async fn post_chat_completion(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u8>().ok())
         .unwrap_or(0);
+    let tier_header: Option<String> = headers
+        .get("x-kuroshio-tier")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     if payload.stream == Some(true) {
         let (tx, rx) = mpsc::channel::<String>(64);
         let state_clone = Arc::clone(&state);
+        let tier_header_clone = tier_header.clone();
         tokio::spawn(async move {
             let req_model = payload.model.as_deref().unwrap_or("").trim().to_string();
             let streamed = if req_model.starts_with("gemini-") {
@@ -2021,7 +2478,13 @@ async fn post_chat_completion(
             };
 
             if !streamed {
-                let resp = resolve_non_streaming(&state_clone, &payload, local_hop).await;
+                let resp = resolve_non_streaming(
+                    &state_clone,
+                    &payload,
+                    local_hop,
+                    tier_header_clone.as_deref(),
+                )
+                .await;
                 let text = resp
                     .choices
                     .first()
@@ -2032,6 +2495,7 @@ async fn post_chat_completion(
                     "object": "chat.completion.chunk",
                     "model": resp.model,
                     "chamber_used": resp.chamber_used,
+                    "tier_used": resp.tier_used,
                     "choices": [{
                         "index": 0,
                         "delta": { "content": text },
@@ -2054,7 +2518,7 @@ async fn post_chat_completion(
             .into_response();
     }
 
-    let resp = resolve_non_streaming(&state, &payload, local_hop).await;
+    let resp = resolve_non_streaming(&state, &payload, local_hop, tier_header.as_deref()).await;
     (StatusCode::OK, Json(resp)).into_response()
 }
 
@@ -2098,10 +2562,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             hf.model_name = model;
         }
     }
+    refresh_revolver_config(&mut revolver).await;
 
     let state = Arc::new(GatewayState {
         revolver: Mutex::new(revolver),
         xai_usage: Mutex::new(XaiUsageTotals::default()),
+        tier_usage: Mutex::new(TierUsageTotals::default()),
+        openai_cooldown_until: AtomicU64::new(0),
+        xai_cooldown_until: AtomicU64::new(0),
         local_pool: LocalNodePool::from_env(),
     });
 
@@ -2141,11 +2609,19 @@ mod tests {
         );
         assert_eq!(
             normalize_gemini_model("gemini-2.5-pro"),
-            "gemini-3.8-flash"
+            "gemini-3.5-flash-lite"
         );
         assert_eq!(
             normalize_gemini_model("gemini-3.5-flash"),
-            "gemini-3.6-flash"
+            "gemini-3.5-flash-lite"
+        );
+        assert_eq!(
+            normalize_gemini_model("gemini-3.8-flash"),
+            "gemini-3.5-flash-lite"
+        );
+        assert_eq!(
+            normalize_gemini_model("gemini-3.6-flash"),
+            "gemini-3.5-flash-lite"
         );
         assert_eq!(
             normalize_gemini_model("gemini-2.5-flash-lite"),
@@ -2153,7 +2629,7 @@ mod tests {
         );
         assert_eq!(
             normalize_gemini_model("gemini-1.5-pro"),
-            "gemini-3.8-flash"
+            "gemini-3.5-flash-lite"
         );
         assert_eq!(normalize_gemini_model("gemini-4-carbon"), "gemini-4-carbon");
         assert_eq!(normalize_gemini_model("gemini-4-argon"), "gemini-4-argon");
@@ -2455,5 +2931,114 @@ mod tests {
             .map(|i| pool.nodes[i].id.as_str())
             .collect();
         assert!(gpu_hop1.is_empty());
+    }
+
+    #[test]
+    fn test_tiered_routing_classification_and_downward_fallback_chains() {
+        let light_req = ChatCompletionRequest {
+            messages: vec![ChatMessageReq {
+                role: "user".to_string(),
+                content: json!("Quick status check?"),
+            }],
+            model: Some("revolver-auto".to_string()),
+            stream: None,
+            max_tokens: None,
+            temperature: None,
+            thinking_level: None,
+            chamber_weights: None,
+        };
+        assert_eq!(
+            classify_revolver_tier(None, "revolver-auto", &light_req),
+            (RevolverTier::Local, false)
+        );
+        assert_eq!(
+            tier_fallback_chain(RevolverTier::Local, false),
+            vec![RevolverTier::Local, RevolverTier::Free]
+        );
+        assert_eq!(
+            tier_fallback_chain(RevolverTier::Local, true),
+            vec![RevolverTier::Local]
+        );
+
+        let normal_req = ChatCompletionRequest {
+            messages: vec![ChatMessageReq {
+                role: "user".to_string(),
+                content: json!(
+                    "Write a clear summary of today's office deployment updates and list three follow-up items for the release checklist."
+                ),
+            }],
+            model: Some("revolver-auto".to_string()),
+            stream: None,
+            max_tokens: None,
+            temperature: None,
+            thinking_level: None,
+            chamber_weights: None,
+        };
+        assert_eq!(
+            classify_revolver_tier(None, "revolver-auto", &normal_req),
+            (RevolverTier::Free, false)
+        );
+        // Free falls back DOWN to Local, NEVER up to Paid
+        assert_eq!(
+            tier_fallback_chain(RevolverTier::Free, false),
+            vec![RevolverTier::Free, RevolverTier::Local]
+        );
+
+        // Explicit tier header / virtual model for Paid falls back DOWN Paid -> Free -> Local
+        assert_eq!(
+            classify_revolver_tier(Some("paid"), "revolver-auto", &normal_req),
+            (RevolverTier::Paid, false)
+        );
+        assert_eq!(
+            classify_revolver_tier(None, "tier:paid", &normal_req),
+            (RevolverTier::Paid, false)
+        );
+        assert_eq!(
+            tier_fallback_chain(RevolverTier::Paid, false),
+            vec![RevolverTier::Paid, RevolverTier::Free, RevolverTier::Local]
+        );
+    }
+
+    #[test]
+    fn test_sync_chamber_config_marks_missing_keys_unconfigured() {
+        let mut revolver = AiModelRevolver::default();
+        let mut vault = serde_json::Map::new();
+        vault.insert("GEMINI_API_KEY".to_string(), json!("gem-test-key"));
+        vault.insert("CLOUDFLARE_API_TOKEN".to_string(), json!("cf-token"));
+        // Deliberately omit CLOUDFLARE_ACCOUNT_ID first
+
+        sync_revolver_chamber_config(&mut revolver, |_| false, Some(&vault), false);
+        let summary = revolver.status_summary(500_000);
+        let status_of = |slot: &str| {
+            summary
+                .iter()
+                .find(|(id, ..)| id == slot)
+                .map(|(_, st, _, _, avail)| (*st, *avail))
+                .unwrap()
+        };
+
+        assert_eq!(status_of("groq_llama70b"), (ChamberStatus::Unconfigured, false));
+        assert_eq!(status_of("openrouter_deepseek_r1"), (ChamberStatus::Unconfigured, false));
+        assert_eq!(status_of("openrouter_llama33"), (ChamberStatus::Unconfigured, false));
+        assert_eq!(status_of("nvidia_nim"), (ChamberStatus::Unconfigured, false));
+        assert_eq!(status_of("hf_router"), (ChamberStatus::Unconfigured, false));
+        // Cloudflare requires both token AND account ID
+        assert_eq!(status_of("cloudflare_llama"), (ChamberStatus::Unconfigured, false));
+        assert_eq!(status_of("ollama_local"), (ChamberStatus::Ready, true));
+        assert_eq!(status_of("gemini_free_tier"), (ChamberStatus::Ready, true));
+
+        // Now add CLOUDFLARE_ACCOUNT_ID and HF cache token -> both transition back to Ready
+        vault.insert("CLOUDFLARE_ACCOUNT_ID".to_string(), json!("cf-acct"));
+        sync_revolver_chamber_config(&mut revolver, |_| false, Some(&vault), true);
+        let summary2 = revolver.status_summary(500_001);
+        let status_of2 = |slot: &str| {
+            summary2
+                .iter()
+                .find(|(id, ..)| id == slot)
+                .map(|(_, st, _, _, avail)| (*st, *avail))
+                .unwrap()
+        };
+        assert_eq!(status_of2("cloudflare_llama"), (ChamberStatus::Ready, true));
+        assert_eq!(status_of2("hf_router"), (ChamberStatus::Ready, true));
     }
 }

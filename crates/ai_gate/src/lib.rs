@@ -82,6 +82,7 @@ pub enum ChamberStatus {
     RateLimited,
     QuotaExhausted,
     Disabled,
+    Unconfigured,
 }
 
 /// A single chamber in the AI Model Revolver holding a free-tier endpoint.
@@ -133,7 +134,7 @@ impl RevolverChamber {
 
     /// Checks if this chamber is available to fire at the given epoch timestamp.
     pub fn is_available(&mut self, now_secs: u64) -> bool {
-        if self.status == ChamberStatus::Disabled {
+        if matches!(self.status, ChamberStatus::Disabled | ChamberStatus::Unconfigured) {
             return false;
         }
 
@@ -458,6 +459,25 @@ impl AiModelRevolver {
             true
         } else if self.gemini_fallback.slot_id == slot_id {
             self.gemini_fallback.trip_rate_limit(now_secs, cooldown_secs);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Explicitly updates a chamber's status (for example marking missing-key slots `Unconfigured`).
+    pub fn set_chamber_status(&mut self, slot_id: &str, status: ChamberStatus) -> bool {
+        if let Some(c) = self.chambers.iter_mut().find(|c| c.slot_id == slot_id) {
+            c.status = status;
+            if status == ChamberStatus::Unconfigured || status == ChamberStatus::Disabled {
+                c.cooldown_until_epoch = 0;
+            }
+            true
+        } else if self.gemini_fallback.slot_id == slot_id {
+            self.gemini_fallback.status = status;
+            if status == ChamberStatus::Unconfigured || status == ChamberStatus::Disabled {
+                self.gemini_fallback.cooldown_until_epoch = 0;
+            }
             true
         } else {
             false
@@ -803,5 +823,36 @@ mod tests {
         let fallback = revolver.spin_and_fire_weighted(&profiles, now_secs);
         assert!(fallback.is_gemini_fallback);
         assert_eq!(fallback.chamber.slot_id, "gemini_free_tier");
+    }
+
+    #[test]
+    fn test_unconfigured_chambers_are_excluded_from_rotation_and_summary() {
+        let mut revolver = AiModelRevolver::default();
+        let now_secs = 400_000;
+
+        for slot in [
+            "groq_llama70b",
+            "openrouter_deepseek_r1",
+            "openrouter_llama33",
+            "nvidia_nim",
+            "hf_router",
+        ] {
+            assert!(revolver.set_chamber_status(slot, ChamberStatus::Unconfigured));
+        }
+
+        let summary = revolver.status_summary(now_secs);
+        let groq = summary.iter().find(|(id, ..)| id == "groq_llama70b").unwrap();
+        assert_eq!(groq.1, ChamberStatus::Unconfigured);
+        assert!(!groq.4);
+
+        let cf = summary.iter().find(|(id, ..)| id == "cloudflare_llama").unwrap();
+        assert_eq!(cf.1, ChamberStatus::Ready);
+        assert!(cf.4);
+
+        // Spinning skips unconfigured slots and fires cloudflare_llama, then ollama_local
+        let first = revolver.spin_and_fire(now_secs);
+        assert_eq!(first.chamber.slot_id, "cloudflare_llama");
+        let second = revolver.spin_and_fire(now_secs);
+        assert_eq!(second.chamber.slot_id, "ollama_local");
     }
 }
