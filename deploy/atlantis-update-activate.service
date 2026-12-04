@@ -1,0 +1,16 @@
+[Unit]
+Description=Activate verified Atlantis update before Home Node starts
+Before=atlantis.service
+ConditionPathExists=/var/lib/atlantis/updates/pending-update.json
+
+[Service]
+Type=oneshot
+User=root
+EnvironmentFile=/etc/atlantis/update-identity.env
+ExecStart=/usr/local/libexec/node_update_agent activate /var/lib/atlantis/updates /usr/local/bin/atlantis-node ${ATLANTIS_RELEASE_ISSUER_DID} ${ATLANTIS_OWNER_DID} ${ATLANTIS_NODE_ID} ${ATLANTIS_NODE_PUBKEY_HEX}
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/usr/local/bin /var/lib/atlantis/updates
+
+[Install]
+WantedBy=atlantis.service

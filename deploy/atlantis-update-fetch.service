@@ -1,0 +1,15 @@
+[Unit]
+Description=Fetch owner-approved Atlantis update for this claimed node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+EnvironmentFile=/etc/atlantis/update-identity.env
+LoadCredentialEncrypted=atlantis-node-signing-seed:/etc/atlantis/node-signing-seed.cred
+ExecStartPre=/usr/local/libexec/node_update_agent make-proof %d/atlantis-node-signing-seed ${ATLANTIS_NODE_ID} /var/lib/atlantis/updates/poll-proof.json
+ExecStart=/usr/local/libexec/node_update_agent fetch ${ATLANTIS_AUTH_ORIGIN} /var/lib/atlantis/updates/poll-proof.json ${ATLANTIS_RELEASE_ISSUER_DID} ${ATLANTIS_OWNER_DID} ${ATLANTIS_NODE_ID} ${ATLANTIS_NODE_PUBKEY_HEX} /var/lib/atlantis/updates
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/atlantis/updates

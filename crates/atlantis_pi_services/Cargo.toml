@@ -5,9 +5,14 @@ edition.workspace = true
 authors.workspace = true
 description = "Pure Rust Raspberry Pi & Edge Services: Siren Radio (8082), AI Revolver (8084), Cinema Media (8085), Codex Studio (5050), and Social Broadcaster"
 
+[features]
+default = []
+image-to-3d = ["dep:ort", "dep:ndarray", "dep:image", "dep:reqwest", "dep:base64"]
+
 [dependencies]
 atlantis_protocol = { path = "../atlantis_protocol" }
 ai_gate = { path = "../ai_gate" }
+kuroshio_mesh = { path = "../kuroshio_mesh" }
 solana_programs = { path = "../solana_programs" }
 sha2.workspace = true
 chacha20poly1305.workspace = true
@@ -26,6 +31,11 @@ ash = "0.38"
 naga = { version = "30.0.1", features = ["wgsl-in", "spv-out"] }
 bytemuck = { version = "1.18", features = ["derive"] }
 rusqlite = { version = "0.32.1", features = ["bundled"] }
+ort = { version = "2.0.0-rc.15", optional = true, default-features = false, features = ["std", "ndarray", "load-dynamic", "openvino", "onednn", "api-22"] }
+ndarray = { version = "0.17", optional = true }
+image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg", "webp"] }
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls", "json"] }
+base64 = { version = "0.22", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

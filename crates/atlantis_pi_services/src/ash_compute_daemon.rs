@@ -14,6 +14,10 @@ use atlantis_pi_services::ash_vulkan_compute::{
     AshVulkanEdgeCompute, ComputeBackendKind, SplatSortResult, SplatSortTask,
 };
 use atlantis_pi_services::drm_scanout::{probe_drm_nodes, DrmScanoutReport};
+#[cfg(feature = "image-to-3d")]
+use atlantis_pi_services::image_to_3d::{
+    ImageTo3dConfig, ImageTo3dRequest, ImageTo3dResponse, ImageTo3dService,
+};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -42,6 +46,15 @@ struct HealthResponse {
     drm_nodes_detected: usize,
     headless_render_nodes: Vec<String>,
     scanout_capable_cards: Vec<String>,
+    image_to_3d_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_to_3d_ov_device: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dg1_detected: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_to_3d_weights_present: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    olympus_offload_url: Option<String>,
 }
 
 pub struct DaemonState {
@@ -49,6 +62,8 @@ pub struct DaemonState {
     pub total_jobs_completed: AtomicU64,
     pub total_splats_sorted: AtomicU64,
     pub drm_report: DrmScanoutReport,
+    #[cfg(feature = "image-to-3d")]
+    pub image_to_3d: Arc<ImageTo3dService>,
 }
 
 impl DaemonState {
@@ -58,17 +73,37 @@ impl DaemonState {
             total_jobs_completed: AtomicU64::new(0),
             total_splats_sorted: AtomicU64::new(0),
             drm_report: probe_drm_nodes(),
+            #[cfg(feature = "image-to-3d")]
+            image_to_3d: Arc::new(ImageTo3dService::new(ImageTo3dConfig::from_env())),
+        }
+    }
+
+    #[cfg(feature = "image-to-3d")]
+    pub fn with_image_to_3d_config(
+        compute: AshVulkanEdgeCompute,
+        img3d_config: ImageTo3dConfig,
+    ) -> Self {
+        Self {
+            compute: Mutex::new(compute),
+            total_jobs_completed: AtomicU64::new(0),
+            total_splats_sorted: AtomicU64::new(0),
+            drm_report: probe_drm_nodes(),
+            image_to_3d: Arc::new(ImageTo3dService::new(img3d_config)),
         }
     }
 }
 
 pub fn build_router(state: Arc<DaemonState>) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/health", get(handle_health))
         .route("/api/v1/compute/splat-sort", post(handle_splat_sort))
         .route("/ws/compute", get(handle_ws_compute))
-        .route("/api/v1/drm/status", get(handle_drm_status))
-        .with_state(state)
+        .route("/api/v1/drm/status", get(handle_drm_status));
+
+    #[cfg(feature = "image-to-3d")]
+    let router = router.route("/api/v1/compute/image-to-3d", post(handle_image_to_3d));
+
+    router.with_state(state)
 }
 
 async fn handle_health(State(state): State<Arc<DaemonState>>) -> Json<HealthResponse> {
@@ -80,6 +115,32 @@ async fn handle_health(State(state): State<Arc<DaemonState>>) -> Json<HealthResp
             guard.is_vulkan_active(),
         )
     };
+    #[cfg(feature = "image-to-3d")]
+    let (
+        image_to_3d_enabled,
+        image_to_3d_ov_device,
+        dg1_detected,
+        image_to_3d_weights_present,
+        olympus_offload_url,
+    ) = {
+        let probe = state.image_to_3d.probe_summary();
+        (
+            true,
+            Some(probe.selected_ov_device),
+            Some(probe.dg1_detected),
+            Some(probe.onnx_weights_present),
+            Some(state.image_to_3d.config.olympus_offload_url.clone()),
+        )
+    };
+    #[cfg(not(feature = "image-to-3d"))]
+    let (
+        image_to_3d_enabled,
+        image_to_3d_ov_device,
+        dg1_detected,
+        image_to_3d_weights_present,
+        olympus_offload_url,
+    ) = (false, None, None, None, None);
+
     Json(HealthResponse {
         status: "ok",
         service: "ash_compute_daemon",
@@ -91,7 +152,26 @@ async fn handle_health(State(state): State<Arc<DaemonState>>) -> Json<HealthResp
         drm_nodes_detected: state.drm_report.nodes.len(),
         headless_render_nodes: state.drm_report.headless_render_nodes.clone(),
         scanout_capable_cards: state.drm_report.scanout_capable_cards.clone(),
+        image_to_3d_enabled,
+        image_to_3d_ov_device,
+        dg1_detected,
+        image_to_3d_weights_present,
+        olympus_offload_url,
     })
+}
+
+#[cfg(feature = "image-to-3d")]
+async fn handle_image_to_3d(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<ImageTo3dRequest>,
+) -> Result<Json<ImageTo3dResponse>, (StatusCode, String)> {
+    match state.image_to_3d.execute(req).await {
+        Ok(resp) => {
+            state.total_jobs_completed.fetch_add(1, Ordering::Relaxed);
+            Ok(Json(resp))
+        }
+        Err(e) => Err((e.http_status(), e.to_string())),
+    }
 }
 
 async fn handle_drm_status() -> Json<DrmScanoutReport> {
@@ -370,5 +450,116 @@ mod tests {
         assert_eq!(state.total_splats_sorted.load(Ordering::Relaxed), 3);
 
         server.abort();
+    }
+
+    #[cfg(feature = "image-to-3d")]
+    #[tokio::test]
+    async fn test_ash_compute_daemon_image_to_3d_http_endpoint() {
+        use atlantis_pi_services::image_to_3d::GatewayPublishReceipt;
+        use atlantis_protocol::{AsynchronousComputeJob, ComputeJobType, ImageTo3dQuality};
+        use axum::{body::Bytes, extract::Path as AxumPath, routing::put};
+        use sha2::{Digest, Sha256};
+
+        // 1. Spin up mock home_node mesh3d gateway
+        let gw_router = Router::new().route(
+            "/api/renders/*artifact_key",
+            put(|AxumPath(key): AxumPath<String>, body: Bytes| async move {
+                let sha = atlantis_protocol::bytes_to_hex(&Sha256::digest(&body));
+                Json(GatewayPublishReceipt {
+                    artifact_key: key.clone(),
+                    sha256: sha.clone(),
+                    etag: format!("\"{}\"", sha),
+                    bytes: body.len(),
+                    revision: 1,
+                    l1_saved: true,
+                    r2_synced: false,
+                    public_url: format!("http://127.0.0.1:8081/api/renders/{}", key),
+                })
+            }),
+        );
+        let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let gw_srv = tokio::spawn(async move {
+            let _ = axum::serve(gw_listener, gw_router).await;
+        });
+
+        // 2. Spin up ash_compute_daemon router with image-to-3d enabled
+        let mut cfg = ImageTo3dConfig::from_env();
+        cfg.gateway_base_url = format!("http://{}", gw_addr);
+        let compute = AshVulkanEdgeCompute::new(None);
+        let state = Arc::new(DaemonState::with_image_to_3d_config(compute, cfg));
+        let app = build_router(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 3. Check /health reports image_to_3d_enabled
+        let (h_status, h_body) = send_http_request(
+            addr,
+            &format!("GET /health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", addr),
+        )
+        .await;
+        assert_eq!(h_status, 200);
+        let h_json: serde_json::Value = serde_json::from_str(&h_body).unwrap();
+        assert_eq!(h_json["image_to_3d_enabled"], true);
+
+        // 4. Create tiny 16x16 PNG data URI using `image`
+        let png_b64: String = {
+            use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+            let img = image::ImageBuffer::from_fn(16, 16, |x, y| {
+                let dx = x as i32 - 8;
+                let dy = y as i32 - 8;
+                if dx * dx + dy * dy <= 25 {
+                    image::Rgba([60u8, 170u8, 220u8, 255u8])
+                } else {
+                    image::Rgba([0u8, 0u8, 0u8, 0u8])
+                }
+            });
+            let mut buf = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+            BASE64_STANDARD.encode(buf.into_inner())
+        };
+        let req = ImageTo3dRequest {
+            job: AsynchronousComputeJob {
+                job_id: uuid::Uuid::new_v4(),
+                client_did: "did:atlantis:lemuria_test".into(),
+                job_type: ComputeJobType::ImageTo3dMesh {
+                    quality: ImageTo3dQuality::Draft,
+                    max_faces: 2048,
+                    generate_collider: false,
+                    anchor_ecef_mm: None,
+                },
+                payload_uri: format!("data:image/png;base64,{}", png_b64),
+                input_hash: [0u8; 32],
+                escrow_account_id: "escrow-http-test".into(),
+                max_latency_secs: 30,
+                reward_cyan: 1.0,
+            },
+            image_base64: None,
+            route: Some("atlantis-3d-local".into()),
+            publish_to_gateway: true,
+            mock_inference: true,
+            grid_resolution: Some(16),
+        };
+        let body = serde_json::to_string(&req).unwrap();
+        let post_req = format!(
+            "POST /api/v1/compute/image-to-3d HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            addr,
+            body.len(),
+            body
+        );
+        let (status, resp_body) = send_http_request(addr, &post_req).await;
+        assert_eq!(status, 200, "unexpected error body: {}", resp_body);
+        let parsed: ImageTo3dResponse = serde_json::from_str(&resp_body).unwrap();
+        assert!(parsed.artifact_key.starts_with("mesh3d/"));
+        assert!(parsed.published_url.is_some());
+        assert!(parsed.vertex_count > 10);
+        assert!(parsed.triangle_count > 10);
+        assert!(parsed.execution_receipt.verify_signature());
+
+        server.abort();
+        gw_srv.abort();
     }
 }

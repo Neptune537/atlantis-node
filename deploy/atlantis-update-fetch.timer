@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for owner-approved Atlantis updates
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=6h
+Persistent=yes
+Unit=atlantis-update-fetch.service
+
+[Install]
+WantedBy=timers.target

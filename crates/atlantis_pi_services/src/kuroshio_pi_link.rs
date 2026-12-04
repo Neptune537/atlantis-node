@@ -5,12 +5,12 @@
 //! - Autonomous Tethering & Gateway detection (checks WAN route & peer mesh availability;
 //!   enables autonomous proxying/relaying if the main home server is partitioned).
 //! - 2-of-3 Quorum directive relay directly into local `kuroshio-actuator` (:8900).
-//! - Delay-Tolerant Network (DTN) store-and-forward outbox persisted to disk.
+//! - Delay-Tolerant Network (DTN) retry outbox (currently process memory).
 //! - Pure-Rust cryptographic integrity using ChaCha20-Poly1305 and Ed25519 authentication.
 
 use axum::{
-    extract::State,
-    http::StatusCode,
+    extract::{ConnectInfo, Query, State},
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::{get, post},
     Json, Router,
@@ -24,12 +24,13 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::os::unix::io::FromRawFd;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tower_http::cors::CorsLayer;
 use tracing::{error, info, warn};
 
@@ -88,6 +89,17 @@ pub struct DtnMessage {
     pub payload: DirectivePayload,
     pub attempts: u32,
     pub created_at_unix: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AgentProcessedRecord {
+    id: String,
+    sender_node: String,
+    recipient_agent: String,
+    processed_ms: u64,
+    receipt_sent: bool,
+    #[serde(default)]
+    remote_ack: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -166,6 +178,7 @@ pub struct AppState {
     pub peers: RwLock<HashMap<String, ClusterPeer>>,
     pub dtn_outbox: RwLock<VecDeque<DtnMessage>>,
     pub dtn_inbox: RwLock<VecDeque<DirectivePayload>>,
+    pub agent_inbox_lock: Mutex<()>,
     pub tethering: RwLock<TetheringState>,
     pub router_node: RwLock<AtlantisRouterNode>,
     pub cluster_key: [u8; 32],
@@ -194,6 +207,7 @@ impl AppState {
             peers: RwLock::new(HashMap::new()),
             dtn_outbox: RwLock::new(VecDeque::new()),
             dtn_inbox: RwLock::new(VecDeque::new()),
+            agent_inbox_lock: Mutex::new(()),
             tethering: RwLock::new(TetheringState {
                 is_wan_available: false,
                 is_home_node_reachable: false,
@@ -219,12 +233,7 @@ impl AppState {
         let cipher = ChaCha20Poly1305::new_from_slice(&self.cluster_key)
             .map_err(|e| format!("cipher init error: {}", e))?;
         let mut nonce_bytes = [0u8; 12];
-        let now_nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        nonce_bytes[..8].copy_from_slice(&(now_nanos as u64).to_le_bytes());
-        nonce_bytes[8..12].copy_from_slice(&((now_nanos >> 64) as u32).to_le_bytes());
+        nonce_bytes.copy_from_slice(&uuid::Uuid::new_v4().as_bytes()[..12]);
         let nonce = Nonce::from_slice(&nonce_bytes);
 
         let ciphertext = cipher
@@ -695,6 +704,36 @@ pub async fn probe_network_environment(state: &Arc<AppState>) {
     }
 }
 
+fn resolve_sebastian_lan_ip() -> String {
+    if let Ok(env_ip) = std::env::var("KUROSHIO_SCREEN_PI_HOST") {
+        let trimmed = env_ip.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(arp) = std::fs::read_to_string("/proc/net/arp") {
+        let mut has_59 = false;
+        for line in arp.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 4 {
+                let ip = cols[0];
+                let flags = cols[2];
+                let mac = cols[3];
+                if flags != "0x0" && mac.eq_ignore_ascii_case("d8:3a:dd:6a:ca:c4") {
+                    return ip.to_string();
+                }
+                if flags != "0x0" && ip == "10.0.0.59" {
+                    has_59 = true;
+                }
+            }
+        }
+        if has_59 {
+            return "10.0.0.59".to_string();
+        }
+    }
+    "10.0.0.60".to_string()
+}
+
 pub async fn probe_tenda_router_node(state: &Arc<AppState>) {
     let is_anchor = state.self_node_id == "sebastian";
     let eth0_start = Instant::now();
@@ -732,25 +771,35 @@ pub async fn probe_tenda_router_node(state: &Arc<AppState>) {
     };
 
     if !is_anchor && !eth0_ok {
-        if let Some(remote) = http_get_json_simple("10.0.0.60", 8901, "/api/link/router", 800).await {
-            let rem_eth0 = remote
-                .get("eth0_reachable")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let rem_wan = remote
-                .get("wan_reachable")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            relay_ok = rem_eth0 || rem_wan;
-            remote_failover = remote
-                .get("loose_cord_failover_active")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if let Some(arr) = remote.get("subnet_192_neighbors").and_then(|v| v.as_array()) {
-                neighbors = arr
-                    .iter()
-                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                    .collect();
+        let resolved_ip = resolve_sebastian_lan_ip();
+        let mut candidates = vec![resolved_ip];
+        for fallback in ["10.0.0.59", "10.0.0.60"] {
+            if !candidates.iter().any(|ip| ip == fallback) {
+                candidates.push(fallback.to_string());
+            }
+        }
+        for host in candidates {
+            if let Some(remote) = http_get_json_simple(&host, 8901, "/api/link/router", 800).await {
+                let rem_eth0 = remote
+                    .get("eth0_reachable")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let rem_wan = remote
+                    .get("wan_reachable")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                relay_ok = rem_eth0 || rem_wan;
+                remote_failover = remote
+                    .get("loose_cord_failover_active")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if let Some(arr) = remote.get("subnet_192_neighbors").and_then(|v| v.as_array()) {
+                    neighbors = arr
+                        .iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect();
+                }
+                break;
             }
         }
     }
@@ -819,7 +868,12 @@ pub async fn probe_peer_bearer(state: &Arc<AppState>, peer_id: &str) {
 
     // 1. Probe Wi-Fi / TCP latency
     let start = Instant::now();
-    let lan_target = format!("{}:{}", peer.lan_ip, TCP_DATA_PORT);
+    let resolved_ip = if peer_id == "sebastian" {
+        resolve_sebastian_lan_ip()
+    } else {
+        peer.lan_ip.clone()
+    };
+    let lan_target = format!("{}:{}", resolved_ip, TCP_DATA_PORT);
     let wifi_res = tokio::time::timeout(
         Duration::from_millis(800),
         TcpStream::connect(&lan_target),
@@ -863,6 +917,9 @@ pub async fn probe_peer_bearer(state: &Arc<AppState>, peer_id: &str) {
     {
         let mut peers = state.peers.write().await;
         if let Some(p) = peers.get_mut(peer_id) {
+            if peer_id == "sebastian" {
+                p.lan_ip = resolved_ip;
+            }
             p.wifi_score = wifi_score;
             p.bt_score = bt_score;
             p.active_bearer = next_bearer;
@@ -883,6 +940,10 @@ pub async fn send_frame_to_stream(
     mut stream: tokio::net::TcpStream,
     frame: &EncryptedFrame,
 ) -> Result<(), String> {
+    write_frame(&mut stream, frame).await
+}
+
+async fn write_frame(stream: &mut tokio::net::TcpStream, frame: &EncryptedFrame) -> Result<(), String> {
     let raw = serde_json::to_vec(frame).map_err(|e| format!("frame serialize: {}", e))?;
     let len = (raw.len() as u32).to_le_bytes();
     stream
@@ -895,6 +956,97 @@ pub async fn send_frame_to_stream(
         .map_err(|e| format!("write payload error: {}", e))?;
     stream.flush().await.map_err(|e| format!("flush: {}", e))?;
     Ok(())
+}
+
+fn agent_inbox_path(state: &AppState) -> PathBuf {
+    state.dtn_store_path.with_extension("agent_mail_inbox.json")
+}
+
+fn agent_processed_path(state: &AppState) -> PathBuf {
+    state.dtn_store_path.with_extension("agent_mail_processed.json")
+}
+
+fn read_agent_processed(state: &AppState) -> Result<Vec<AgentProcessedRecord>, String> {
+    match std::fs::read(agent_processed_path(state)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("processed receipt parse: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("processed receipt read: {e}")),
+    }
+}
+
+fn save_agent_processed(state: &AppState, records: &[AgentProcessedRecord]) -> Result<(), String> {
+    use std::io::Write;
+    let path = agent_processed_path(state);
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+    let tmp = path.with_extension(format!("processed.tmp-{}", uuid::Uuid::new_v4().simple()));
+    let bytes = serde_json::to_vec(records).map_err(|e| e.to_string())?;
+    let write = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &path)?;
+        if let Some(parent) = path.parent() { std::fs::File::open(parent)?.sync_all()?; }
+        Ok(())
+    })();
+    if write.is_err() { let _ = std::fs::remove_file(tmp); }
+    write.map_err(|e| format!("processed receipt persist: {e}"))
+}
+
+fn matching_agent_token(agent: &str, token: &str) -> bool {
+    if token.len() < 32 || agent.is_empty() || agent.len() > 64 { return false; }
+    let Ok(path) = std::env::var("KUROSHIO_AGENT_MAIL_AGENT_TOKENS_PATH") else { return false; };
+    let Ok(bytes) = std::fs::read(path) else { return false; };
+    let Ok(tokens) = serde_json::from_slice::<HashMap<String, String>>(&bytes) else { return false; };
+    let Some(expected) = tokens.get(agent) else { return false; };
+    if expected.len() != token.len() || expected.len() < 32 { return false; }
+    let mismatch = expected.as_bytes().iter().zip(token.as_bytes()).fold(0u8, |v, (a,b)| v | (a ^ b));
+    mismatch == 0
+}
+
+fn authorized_agent(addr: SocketAddr, headers: &HeaderMap, agent: &str) -> bool {
+    if !addr.ip().is_loopback() { return false; }
+    headers.get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|token| matching_agent_token(agent, token))
+}
+
+async fn persist_agent_message(state: &AppState, directive: &DirectivePayload) -> Result<bool, String> {
+    if directive.target_node != state.self_node_id || directive.directive_id.is_empty()
+        || directive.directive_id.len() > 96
+        || !directive.directive_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        || directive.sender_node == state.self_node_id
+        || !directive.data.get("recipient_agent").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty() && s.len() <= 64)
+        || !directive.data.get("body").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty() && s.len() <= 4096)
+    { return Err("invalid agent message or target".into()); }
+    let _guard = state.agent_inbox_lock.lock().await;
+    let path = agent_inbox_path(state);
+    let mut inbox: Vec<DirectivePayload> = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("agent inbox parse: {e}"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("agent inbox read: {e}")),
+    };
+    if let Some(existing) = inbox.iter().find(|m| m.directive_id == directive.directive_id) {
+        if existing.sender_node != directive.sender_node || existing.data != directive.data { return Err("conflicting agent message ID".into()); }
+        return Ok(false);
+    }
+    if inbox.len() >= MAX_DTN_QUEUE { return Err("agent inbox full".into()); }
+    inbox.push(directive.clone());
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| format!("agent inbox directory: {e}"))?; }
+    let tmp = path.with_extension(format!("agent_mail_inbox.tmp-{}", uuid::Uuid::new_v4().simple()));
+    let bytes = serde_json::to_vec(&inbox).map_err(|e| e.to_string())?;
+    let write = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &path)?;
+        if let Some(parent) = path.parent() { std::fs::File::open(parent)?.sync_all()?; }
+        Ok(())
+    })();
+    if write.is_err() { let _ = std::fs::remove_file(&tmp); }
+    write.map_err(|e| format!("agent inbox persist: {e}"))?;
+    Ok(true)
 }
 
 pub async fn read_frame_from_stream(
@@ -939,17 +1091,23 @@ pub async fn dispatch_directive_to_peer(
     match peer.active_bearer {
         BearerType::WifiLan => {
             let addr = format!("{}:{}", peer.lan_ip, TCP_DATA_PORT);
-            let stream = TcpStream::connect(&addr)
+            let mut stream = TcpStream::connect(&addr)
                 .await
                 .map_err(|e| format!("connect TCP to {}: {}", addr, e))?;
-            send_frame_to_stream(stream, &frame).await?;
+            write_frame(&mut stream, &frame).await?;
+            if payload.directive_type == "AGENT_MESSAGE" || payload.directive_type == "AGENT_PROCESSED_RECEIPT" {
+                await_agent_receipt(state, &mut stream, payload).await?;
+            }
         }
         BearerType::BluetoothRfcomm => {
             #[cfg(target_os = "linux")]
             {
-                let stream =
+                let mut stream =
                     linux_rfcomm::connect_rfcomm(&peer.bt_mac, RFCOMM_CHANNEL).await?;
-                send_frame_to_stream(stream, &frame).await?;
+                write_frame(&mut stream, &frame).await?;
+                if payload.directive_type == "AGENT_MESSAGE" || payload.directive_type == "AGENT_PROCESSED_RECEIPT" {
+                    await_agent_receipt(state, &mut stream, payload).await?;
+                }
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -964,6 +1122,24 @@ pub async fn dispatch_directive_to_peer(
     Ok(())
 }
 
+async fn await_agent_receipt(state: &AppState, stream: &mut TcpStream, message: &DirectivePayload) -> Result<(), String> {
+    let frame = tokio::time::timeout(Duration::from_secs(5), read_frame_from_stream(stream))
+        .await.map_err(|_| "delivery receipt timeout".to_string())??
+        .ok_or("delivery receipt missing")?;
+    let plain = state.decrypt(&frame)?;
+    let receipt: DirectivePayload = serde_json::from_slice(&plain).map_err(|e| format!("delivery receipt parse: {e}"))?;
+    let (expected_type, expected_status) = if message.directive_type == "AGENT_PROCESSED_RECEIPT" {
+        ("AGENT_PROCESSED_STORED", "DURABLE")
+    } else { ("AGENT_DELIVERY_RECEIPT", "DURABLE") };
+    if receipt.directive_type != expected_type
+        || receipt.directive_id != message.directive_id
+        || receipt.sender_node != message.target_node
+        || receipt.target_node != state.self_node_id
+        || receipt.data.get("status").and_then(|v| v.as_str()) != Some(expected_status)
+    { return Err("delivery receipt mismatch".into()); }
+    Ok(())
+}
+
 pub async fn handle_incoming_frame(state: Arc<AppState>, mut stream: tokio::net::TcpStream) {
     match read_frame_from_stream(&mut stream).await {
         Ok(None) => {}
@@ -974,6 +1150,75 @@ pub async fn handle_incoming_frame(state: Arc<AppState>, mut stream: tokio::net:
                         "Received directive '{}' (type {}) from {}",
                         directive.directive_id, directive.directive_type, directive.sender_node
                     );
+
+                    if directive.directive_type == "AGENT_MESSAGE" {
+                        match persist_agent_message(&state, &directive).await {
+                            Ok(new) => {
+                                if new {
+                                    let mut inbox = state.dtn_inbox.write().await;
+                                    if inbox.len() >= MAX_DTN_QUEUE { inbox.pop_front(); }
+                                    inbox.push_back(directive.clone());
+                                }
+                                let receipt = DirectivePayload {
+                                    directive_id: directive.directive_id,
+                                    sender_node: state.self_node_id.clone(),
+                                    target_node: directive.sender_node,
+                                    directive_type: "AGENT_DELIVERY_RECEIPT".into(),
+                                    timestamp_unix: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+                                    data: json!({"status":"DURABLE"}),
+                                    signature_hex: None,
+                                };
+                                if let Ok(bytes) = serde_json::to_vec(&receipt) {
+                                    if let Ok(frame) = state.encrypt(&bytes) { let _ = write_frame(&mut stream, &frame).await; }
+                                }
+                            }
+                            Err(e) => warn!("Agent message rejected: {e}"),
+                        }
+                        return;
+                    }
+
+                    if directive.directive_type == "AGENT_PROCESSED_RECEIPT" {
+                        let agent = directive.data.get("recipient_agent").and_then(|v| v.as_str()).unwrap_or("");
+                        let processed_ms = directive.data.get("processed_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                        if directive.target_node != state.self_node_id || agent.is_empty() || agent.len() > 64
+                            || processed_ms == 0 || directive.directive_id.is_empty() || directive.directive_id.len() > 96 {
+                            warn!("Rejected malformed processed receipt");
+                            return;
+                        }
+                        let _guard = state.agent_inbox_lock.lock().await;
+                        match read_agent_processed(&state) {
+                            Ok(mut records) => {
+                                let mut durable = false;
+                                if let Some(existing) = records.iter().find(|r| r.id == directive.directive_id && r.remote_ack) {
+                                    if existing.sender_node != directive.sender_node || existing.recipient_agent != agent || existing.processed_ms != processed_ms {
+                                        warn!("Conflicting processed receipt for {}", directive.directive_id);
+                                    } else { durable = true; }
+                                } else if records.len() < MAX_DTN_QUEUE {
+                                    records.push(AgentProcessedRecord {
+                                        id: directive.directive_id.clone(), sender_node: directive.sender_node.clone(),
+                                        recipient_agent: agent.into(), processed_ms, receipt_sent: true, remote_ack: true,
+                                    });
+                                    match save_agent_processed(&state, &records) {
+                                        Ok(()) => durable = true,
+                                        Err(e) => warn!("Could not persist processed receipt: {e}"),
+                                    }
+                                }
+                                if durable {
+                                    let ack = DirectivePayload {
+                                        directive_id: directive.directive_id, sender_node: state.self_node_id.clone(),
+                                        target_node: directive.sender_node, directive_type: "AGENT_PROCESSED_STORED".into(),
+                                        timestamp_unix: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+                                        data: json!({"status":"DURABLE"}), signature_hex: None,
+                                    };
+                                    if let Ok(bytes) = serde_json::to_vec(&ack) {
+                                        if let Ok(frame) = state.encrypt(&bytes) { let _ = write_frame(&mut stream, &frame).await; }
+                                    }
+                                }
+                            }
+                            Err(e) => warn!("Could not read processed receipts: {e}"),
+                        }
+                        return;
+                    }
 
                     // If Quorum Action, forward to local kuroshio-actuator (:8900)
                     if directive.directive_type == "QUORUM_ACTION" {
@@ -1130,6 +1375,31 @@ pub fn spawn_maintenance_loop(state: Arc<AppState>) {
                     }
                 }
             }
+
+            // Processed receipts survive restarts and are retried until the sender persists them.
+            let pending = {
+                let _guard = state.agent_inbox_lock.lock().await;
+                read_agent_processed(&state).unwrap_or_default().into_iter()
+                    .filter(|r| !r.remote_ack && !r.receipt_sent).take(5).collect::<Vec<_>>()
+            };
+            for record in pending {
+                let receipt = DirectivePayload {
+                    directive_id: record.id.clone(), sender_node: state.self_node_id.clone(),
+                    target_node: record.sender_node.clone(), directive_type: "AGENT_PROCESSED_RECEIPT".into(),
+                    timestamp_unix: record.processed_ms / 1000,
+                    data: json!({"recipient_agent":record.recipient_agent,"processed_ms":record.processed_ms}),
+                    signature_hex: None,
+                };
+                if dispatch_directive_to_peer(&state, &record.sender_node, &receipt).await.is_ok() {
+                    let _guard = state.agent_inbox_lock.lock().await;
+                    if let Ok(mut records) = read_agent_processed(&state) {
+                        if let Some(r) = records.iter_mut().find(|r| r.id == record.id && !r.remote_ack) {
+                            r.receipt_sent = true;
+                            if let Err(e) = save_agent_processed(&state, &records) { warn!("Processed receipt update failed: {e}"); }
+                        }
+                    }
+                }
+            }
         }
     });
 }
@@ -1162,17 +1432,41 @@ async fn get_link_status(State(state): State<Arc<AppState>>) -> impl IntoRespons
 
 #[derive(Deserialize)]
 struct SendDirectiveRequest {
+    #[serde(default)]
+    pub directive_id: Option<String>,
     pub destination: String,
     pub directive_type: String,
     pub data: serde_json::Value,
 }
 
+fn authorized_local_control(state: &AppState, addr: SocketAddr, headers: &HeaderMap) -> bool {
+    if !addr.ip().is_loopback() { return false; }
+    let Some(token) = headers.get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer ")) else { return false; };
+    if token.len() < 32 { return false; }
+    let mut hasher = Sha256::new();
+    hasher.update(b"kuroshio-cluster-pi-link-v1:");
+    hasher.update(token.as_bytes());
+    let candidate: [u8; 32] = hasher.finalize().into();
+    let mismatch = candidate.iter().zip(state.cluster_key.iter()).fold(0u8, |v, (a,b)| v | (a ^ b));
+    mismatch == 0
+}
+
 async fn send_directive_handler(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(state): State<Arc<AppState>>,
     Json(req): Json<SendDirectiveRequest>,
 ) -> impl IntoResponse {
+    if !authorized_local_control(&state, addr, &headers) {
+        return (StatusCode::FORBIDDEN, Json(json!({"status":"REJECTED","reason":"local_auth_required"})));
+    }
+    if req.directive_id.as_ref().is_some_and(|id| id.is_empty() || id.len() > 96 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"status":"REJECTED","reason":"invalid_directive_id"})));
+    }
     let directive = DirectivePayload {
-        directive_id: format!("dir_{}", uuid::Uuid::new_v4().simple()),
+        directive_id: req.directive_id.unwrap_or_else(|| format!("dir_{}", uuid::Uuid::new_v4().simple())),
         sender_node: state.self_node_id.clone(),
         target_node: req.destination.clone(),
         directive_type: req.directive_type,
@@ -1188,12 +1482,19 @@ async fn send_directive_handler(
         Ok(_) => (
             StatusCode::OK,
             Json(json!({
-                "status": "SENT",
+                "status": if directive.directive_type == "AGENT_MESSAGE" { "DELIVERED" } else { "SENT" },
                 "directive_id": directive.directive_id,
                 "bearer": "DIRECT_ACTIVE",
             })),
         ),
         Err(e) => {
+            if directive.directive_type == "AGENT_MESSAGE" {
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+                    "status": "NOT_SENT",
+                    "directive_id": directive.directive_id,
+                    "error": e,
+                })));
+            }
             warn!("Direct dispatch failed, queuing to DTN: {}", e);
             let mut outbox = state.dtn_outbox.write().await;
             if outbox.len() >= MAX_DTN_QUEUE {
@@ -1218,13 +1519,134 @@ async fn send_directive_handler(
     }
 }
 
-async fn get_inbox_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+async fn get_inbox_handler(ConnectInfo(addr): ConnectInfo<SocketAddr>, headers: HeaderMap, State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if !authorized_local_control(&state, addr, &headers) {
+        return (StatusCode::FORBIDDEN, Json(json!({"status":"REJECTED","reason":"local_auth_required"})));
+    }
     let inbox = state.dtn_inbox.read().await;
     let list: Vec<DirectivePayload> = inbox.iter().cloned().collect();
-    Json(json!({
+    (StatusCode::OK, Json(json!({
         "inbox": list,
         "count": list.len(),
-    }))
+    })))
+}
+
+async fn get_agent_mail_inbox(ConnectInfo(addr): ConnectInfo<SocketAddr>, headers: HeaderMap, State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if !authorized_local_control(&state, addr, &headers) {
+        return (StatusCode::FORBIDDEN, Json(json!({"status":"REJECTED","reason":"local_auth_required"})));
+    }
+    let _guard = state.agent_inbox_lock.lock().await;
+    let path = agent_inbox_path(&state);
+    let messages: Vec<DirectivePayload> = match std::fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(messages) => messages,
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":format!("agent inbox parse: {e}")}))),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":format!("agent inbox read: {e}")}))),
+    };
+    (StatusCode::OK, Json(json!({"inbox":messages,"count":messages.len()})))
+}
+
+#[derive(Deserialize)]
+struct AgentInboxQuery { agent: String }
+
+async fn get_agent_mail_for_agent(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>, headers: HeaderMap,
+    State(state): State<Arc<AppState>>, Query(query): Query<AgentInboxQuery>,
+) -> impl IntoResponse {
+    if !authorized_agent(addr, &headers, &query.agent) {
+        return (StatusCode::FORBIDDEN, Json(json!({"error":"agent_auth_required"})));
+    }
+    let _guard = state.agent_inbox_lock.lock().await;
+    let inbox: Vec<DirectivePayload> = match std::fs::read(agent_inbox_path(&state)) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) { Ok(v) => v, Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":e.to_string()}))) },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":e.to_string()}))),
+    };
+    let processed = match read_agent_processed(&state) {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":e}))),
+    };
+    let pending: Vec<_> = inbox.into_iter().filter(|m| {
+        m.data.get("recipient_agent").and_then(|v| v.as_str()) == Some(query.agent.as_str())
+            && !processed.iter().any(|p| p.id == m.directive_id)
+    }).collect();
+    (StatusCode::OK, Json(json!({"inbox":pending,"messages":pending,"count":pending.len()})))
+}
+
+#[derive(Deserialize)]
+struct MarkAgentProcessed { id: String, recipient_agent: String }
+
+async fn mark_agent_mail_processed(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>, headers: HeaderMap,
+    State(state): State<Arc<AppState>>, Json(req): Json<MarkAgentProcessed>,
+) -> impl IntoResponse {
+    if !authorized_agent(addr, &headers, &req.recipient_agent) {
+        return (StatusCode::FORBIDDEN, Json(json!({"error":"agent_auth_required"})));
+    }
+    let record = {
+        let _guard = state.agent_inbox_lock.lock().await;
+        let inbox: Vec<DirectivePayload> = match std::fs::read(agent_inbox_path(&state)) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) { Ok(v) => v, Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":e.to_string()}))) },
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":e.to_string()}))),
+        };
+        let Some(message) = inbox.iter().find(|m| m.directive_id == req.id && m.target_node == state.self_node_id
+            && m.data.get("recipient_agent").and_then(|v| v.as_str()) == Some(req.recipient_agent.as_str())) else {
+            return (StatusCode::NOT_FOUND, Json(json!({"error":"message_not_found_for_agent"})));
+        };
+        let mut records = match read_agent_processed(&state) {
+            Ok(v) => v,
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":e}))),
+        };
+        let record = if let Some(existing) = records.iter().find(|r| r.id == req.id) {
+            existing.clone()
+        } else {
+            if records.len() >= MAX_DTN_QUEUE { return (StatusCode::INSUFFICIENT_STORAGE, Json(json!({"error":"processed_receipts_full"}))); }
+            let new = AgentProcessedRecord {
+                id: req.id.clone(), sender_node: message.sender_node.clone(), recipient_agent: req.recipient_agent.clone(),
+                processed_ms: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
+                receipt_sent: false, remote_ack: false,
+            };
+            records.push(new.clone());
+            if let Err(e) = save_agent_processed(&state, &records) { return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":e}))); }
+            new
+        };
+        record
+    };
+    if record.receipt_sent || record.remote_ack { return (StatusCode::OK, Json(json!({"id":record.id,"state":"processed","receipt":"sent"}))); }
+    let receipt = DirectivePayload {
+        directive_id: record.id.clone(), sender_node: state.self_node_id.clone(), target_node: record.sender_node.clone(),
+        directive_type: "AGENT_PROCESSED_RECEIPT".into(), timestamp_unix: record.processed_ms / 1000,
+        data: json!({"recipient_agent":record.recipient_agent,"processed_ms":record.processed_ms}), signature_hex: None,
+    };
+    let sent = dispatch_directive_to_peer(&state, &record.sender_node, &receipt).await.is_ok();
+    if sent {
+        let _guard = state.agent_inbox_lock.lock().await;
+        if let Ok(mut records) = read_agent_processed(&state) {
+            if let Some(r) = records.iter_mut().find(|r| r.id == req.id) {
+                r.receipt_sent = true;
+                if let Err(e) = save_agent_processed(&state, &records) { return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":e}))); }
+            }
+        }
+    }
+    (StatusCode::OK, Json(json!({"id":req.id,"state":"processed","receipt":if sent {"sent"} else {"pending"}})))
+}
+
+async fn get_agent_mail_receipts(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>, headers: HeaderMap, State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    if !authorized_local_control(&state, addr, &headers) {
+        return (StatusCode::FORBIDDEN, Json(json!({"error":"local_auth_required"})));
+    }
+    let _guard = state.agent_inbox_lock.lock().await;
+    match read_agent_processed(&state) {
+        Ok(records) => {
+            let receipts: Vec<_> = records.into_iter().filter(|r| r.remote_ack).collect();
+            (StatusCode::OK, Json(json!({"receipts":receipts})))
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":e}))),
+    }
 }
 
 async fn get_tether_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -1440,6 +1862,10 @@ pub fn make_app(state: Arc<AppState>) -> Router {
         .route("/api/link/status", get(get_link_status))
         .route("/api/link/send", post(send_directive_handler))
         .route("/api/link/inbox", get(get_inbox_handler))
+        .route("/api/link/agent-mail/inbox", get(get_agent_mail_inbox))
+        .route("/api/link/agent-mail/for-agent", get(get_agent_mail_for_agent))
+        .route("/api/link/agent-mail/processed", post(mark_agent_mail_processed))
+        .route("/api/link/agent-mail/receipts", get(get_agent_mail_receipts))
         .route("/api/link/tether/status", get(get_tether_status))
         .route("/api/link/router", get(get_router_node))
         .route("/api/link/repeater/status", get(get_repeater_status))
@@ -1473,17 +1899,25 @@ pub async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Prefer env / ATLANTIS_DATA_DIR; retain Triton layout only as last-resort fallback.
     let data_dir = std::env::var("KUROSHIO_DATA_DIR")
         .or_else(|_| std::env::var("ATLANTIS_DATA_DIR"))
-        .unwrap_or_else(|_| "/home/zero/projects/Kuroshio Gyre/data".into());
+        .unwrap_or_else(|_| {
+            [
+                "/home/zero/projects/Kuroshio Gyre/data",
+                "/home/zero/kuroshio_sealed_node/data",
+                "/home/zero/data",
+                "./data",
+            ]
+            .into_iter()
+            .find(|dir| std::path::Path::new(dir).join(".vault_cluster_token").is_file())
+            .unwrap_or("/home/zero/projects/Kuroshio Gyre/data")
+            .to_string()
+        });
     let token_path = std::env::var("KUROSHIO_VAULT_CLUSTER_TOKEN_PATH").unwrap_or_else(|_| {
         format!("{}/.vault_cluster_token", data_dir.trim_end_matches('/'))
     });
-    let cluster_token = std::fs::read_to_string(&token_path).unwrap_or_else(|_| {
-        tracing::warn!(
-            "vault cluster token missing at {}; using ephemeral default (set KUROSHIO_VAULT_CLUSTER_TOKEN_PATH)",
-            token_path
-        );
-        "kuroshio_default_secret_cluster_token".into()
-    });
+    let cluster_token = std::fs::read_to_string(&token_path)?;
+    if cluster_token.trim().len() < 32 {
+        return Err(format!("Pi Link cluster token at {token_path} is too short").into());
+    }
 
     let (lan_ip, bt_mac) = detect_interfaces(&self_node_id);
     info!(
@@ -1526,7 +1960,7 @@ pub async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind(&bind_addr).await?;
     info!("Kuroshio Pi Link REST API listening on http://{}", bind_addr);
 
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
 }
 
@@ -1651,6 +2085,49 @@ mod tests {
 
         let decrypted = state.decrypt(&frame).expect("decryption failed");
         assert_eq!(plaintext, decrypted);
+    }
+
+    #[test]
+    fn test_control_api_requires_local_matching_token() {
+        let token = "test-cluster-token-at-least-32-bytes-long";
+        let state = AppState::new("test_node".into(), "localhost".into(), "127.0.0.1".into(), "AA:BB:CC:DD:EE:FF".into(), PathBuf::from("/tmp/test_dtn_auth.json"), token);
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+        assert!(authorized_local_control(&state, "127.0.0.1:1000".parse().unwrap(), &headers));
+        assert!(!authorized_local_control(&state, "10.0.0.237:1000".parse().unwrap(), &headers));
+        headers.insert(axum::http::header::AUTHORIZATION, "Bearer wrong-token-at-least-32-bytes-long".parse().unwrap());
+        assert!(!authorized_local_control(&state, "127.0.0.1:1000".parse().unwrap(), &headers));
+    }
+
+    #[tokio::test]
+    async fn agent_mail_inbox_is_durable_and_deduplicated() {
+        let base = std::env::temp_dir().join(format!("pi-link-mail-{}.json", uuid::Uuid::new_v4().simple()));
+        let state = AppState::new("sebastian".into(), "localhost".into(), "127.0.0.1".into(), "AA:BB:CC:DD:EE:FF".into(), base, "test-cluster-token-at-least-32-bytes-long");
+        let message = DirectivePayload {
+            directive_id: "am_test_1".into(), sender_node: "ursula".into(), target_node: "sebastian".into(),
+            directive_type: "AGENT_MESSAGE".into(), timestamp_unix: 1,
+            data: json!({"recipient_agent":"sebastian","body":"hello"}), signature_hex: None,
+        };
+        assert_eq!(persist_agent_message(&state, &message).await.unwrap(), true);
+        assert_eq!(persist_agent_message(&state, &message).await.unwrap(), false);
+        let saved: Vec<DirectivePayload> = serde_json::from_slice(&std::fs::read(agent_inbox_path(&state)).unwrap()).unwrap();
+        assert_eq!(saved.len(), 1);
+        let processed = AgentProcessedRecord {
+            id: message.directive_id.clone(), sender_node: message.sender_node.clone(),
+            recipient_agent: "sebastian".into(), processed_ms: 1234,
+            receipt_sent: false, remote_ack: false,
+        };
+        save_agent_processed(&state, &[processed]).unwrap();
+        let restored = read_agent_processed(&state).unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].processed_ms, 1234);
+        assert!(!restored[0].receipt_sent);
+        let mut wrong_target = message.clone();
+        wrong_target.directive_id = "am_test_2".into();
+        wrong_target.target_node = "triton".into();
+        assert!(persist_agent_message(&state, &wrong_target).await.is_err());
+        let _ = std::fs::remove_file(agent_inbox_path(&state));
+        let _ = std::fs::remove_file(agent_processed_path(&state));
     }
 
     #[test]

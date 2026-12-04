@@ -57,9 +57,149 @@ pub struct CommitNodeClaimRequest {
     pub role: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ApproveNodeContactRequest { pub pairing_code: String }
+#[derive(Debug, Deserialize)]
+pub struct ApproveNodeUpdateRequest {
+    pub manifest: atlantis_protocol::NodeReleaseManifest,
+    pub binary_url: String,
+}
+
+async fn post_node_contact(
+    State(state): State<Arc<AppState>>,
+    Json(proof): Json<home_node::sessions::NodeContactProof>,
+) -> Result<Json<home_node::sessions::PendingNodeContact>, (StatusCode, String)> {
+    let now = current_time()?;
+    state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+        .request_node_contact(&proof, now).map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+async fn post_node_contact_approve(
+    State(state): State<Arc<AppState>>, headers: HeaderMap,
+    Json(req): Json<ApproveNodeContactRequest>,
+) -> Result<Json<home_node::sessions::AccountNodeRecord>, (StatusCode, String)> {
+    let principal = authenticate_session(&state, &headers)?;
+    let now = current_time()?;
+    state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+        .approve_node_contact(&principal, &req.pairing_code, now).map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+async fn get_node_contact_status(State(state): State<Arc<AppState>>, Path(id): Path<String>)
+    -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let now = current_time()?;
+    let approved = state.sessions.lock()
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+        .node_contact_approved(&id, now)
+        .map_err(|_| (StatusCode::NOT_FOUND, "Unknown or expired contact".into()))?;
+    Ok(Json(serde_json::json!({"approved": approved})))
+}
+
+async fn post_node_update_approve(State(state): State<Arc<AppState>>, headers: HeaderMap,
+    Path(node_id): Path<String>, Json(req): Json<ApproveNodeUpdateRequest>)
+    -> Result<Json<home_node::sessions::ApprovedNodeUpdate>, (StatusCode, String)> {
+    let principal = authenticate_session(&state, &headers)?;
+    let now = current_time()?;
+    let issuer = std::env::var("ATLANTIS_RELEASE_ISSUER_DID")
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Release issuer is not configured".into()))?;
+    state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+        .approve_node_update(&principal, &node_id, &req.manifest, &req.binary_url, &issuer, now)
+        .map(Json).map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+async fn post_node_update_poll(State(state): State<Arc<AppState>>,
+    Json(proof): Json<home_node::sessions::NodeContactProof>)
+    -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let now = current_time()?;
+    let update = state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+        .poll_node_update(&proof, now).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::json!({"update": update})))
+}
+
+async fn post_node_ownership_status(State(state): State<Arc<AppState>>,
+    Json(proof): Json<home_node::sessions::NodeContactProof>)
+    -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let now = current_time()?;
+    let owner = state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+        .node_ownership_status(&proof, now).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::json!({"claimed": owner.is_some(), "owner_did": owner})))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncJwksRequest {
     pub jwks_json: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenOfficePrivateRequest { agent: String, message: String }
+#[derive(Debug, Deserialize)]
+struct OfficePrivateMessageRequest { text: String }
+
+fn office_owner(state: &AppState, headers: &HeaderMap) -> Result<String, (StatusCode, String)> {
+    let principal = authenticate_session(state, headers)?;
+    if state.venture_owner_did.as_deref() != Some(&principal) {
+        return Err((StatusCode::FORBIDDEN, "Private Office sessions require the configured owner".into()));
+    }
+    Ok(principal)
+}
+
+async fn list_office_private(State(state): State<Arc<AppState>>, headers: HeaderMap)
+    -> Result<Json<Vec<home_node::sessions::OfficePrivateSession>>, (StatusCode, String)> {
+    let owner = office_owner(&state, &headers)?;
+    state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+        .list_office_private_sessions(&owner).map(Json).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))
+}
+
+/// Shared account snapshot for native Android and web Office clients.
+async fn get_ecosystem(State(state): State<Arc<AppState>>, headers: HeaderMap)
+    -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let principal = authenticate_session(&state, &headers)?;
+    let store = state.sessions.lock()
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?;
+    let nodes = store.list_account_nodes(&principal)
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+    let private_sessions = if state.venture_owner_did.as_deref() == Some(&principal) {
+        store.list_office_private_sessions(&principal)
+            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?
+    } else { Vec::new() };
+    Ok(Json(serde_json::json!({
+        "principal_did": principal,
+        "nodes": nodes,
+        "private_sessions": private_sessions,
+        "office_representatives": ["levi", "sebastian", "scuttle", "ursula", "triton"],
+        "private_session_available": state.venture_owner_did.as_deref() == Some(&principal),
+        "node_claim_required_for_tools": true
+    })))
+}
+
+async fn open_office_private(State(state): State<Arc<AppState>>, headers: HeaderMap,
+    Json(req): Json<OpenOfficePrivateRequest>)
+    -> Result<Json<home_node::sessions::OfficePrivateSession>, (StatusCode, String)> {
+    let owner = office_owner(&state, &headers)?;
+    let now = current_time()?;
+    state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+        .open_office_private_session(&owner, &req.agent, &req.message, now)
+        .map(Json).map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+async fn list_office_private_messages(State(state): State<Arc<AppState>>, headers: HeaderMap,
+    Path(id): Path<String>)
+    -> Result<Json<Vec<home_node::sessions::OfficePrivateMessage>>, (StatusCode, String)> {
+    let owner = office_owner(&state, &headers)?;
+    state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+        .list_office_private_messages(&owner, &id).map(Json)
+        .map_err(|_| (StatusCode::NOT_FOUND, "Session unavailable".into()))
+}
+
+async fn post_office_private_message(State(state): State<Arc<AppState>>, headers: HeaderMap,
+    Path(id): Path<String>, Json(req): Json<OfficePrivateMessageRequest>)
+    -> Result<Json<home_node::sessions::OfficePrivateMessage>, (StatusCode, String)> {
+    let owner = office_owner(&state, &headers)?;
+    let now = current_time()?;
+    state.sessions.lock().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+        .post_office_private_message(&owner, &id, &req.text, now).map(Json)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid or unavailable session".into()))
 }
 
 fn bearer(headers: &HeaderMap) -> Result<&str, (StatusCode, String)> {
@@ -420,6 +560,34 @@ async fn get_account_nodes(State(state): State<Arc<AppState>>, headers: HeaderMa
     })))
 }
 
+/// Issue a short-lived receipt only for a cryptographically claimed node of this account.
+async fn get_node_tool_receipt(
+    State(state): State<Arc<AppState>>, headers: HeaderMap, Path(node_id): Path<String>,
+) -> Result<Json<atlantis_protocol::NodeToolReceipt>, (StatusCode, String)> {
+    let principal = authenticate_session(&state, &headers)?;
+    let now = current_time()?;
+    let pubkey = state.sessions.lock()
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable".into()))?
+        .claimed_node_pubkey(&principal, &node_id)
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?
+        .ok_or((StatusCode::FORBIDDEN, "Node has not completed a device-key claim for this account".into()))?;
+    let seed_hex = std::env::var("ATLANTIS_TOOL_RECEIPT_SIGNING_SEED_HEX")
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Tool receipt signer unavailable".into()))?;
+    let seed_vec = atlantis_protocol::hex_to_bytes(&seed_hex)
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Invalid receipt signer configuration".into()))?;
+    let seed: [u8; 32] = seed_vec.try_into()
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Invalid receipt signer configuration".into()))?;
+    let issuer = atlantis_protocol::PearlEnclaveIdentity::from_seed(seed);
+    let catalog = std::env::var("ATLANTIS_NODE_TOOL_CATALOG_JSON")
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Tool catalog unavailable".into()))?;
+    let artifacts: Vec<atlantis_protocol::ToolArtifact> = serde_json::from_str(&catalog)
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Invalid tool catalog configuration".into()))?;
+    let receipt = atlantis_protocol::NodeToolReceipt::issue(&issuer, principal, node_id,
+        pubkey, now, now + 3600, artifacts)
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Tool catalog validation failed".into()))?;
+    Ok(Json(receipt))
+}
+
 async fn post_account_node(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -680,9 +848,19 @@ fn auth_router(state: Arc<AppState>, origins: Vec<HeaderValue>) -> Router {
         .route("/api/auth/estate", get(get_account_estate))
         .route("/api/auth/estate/planet", post(post_personal_planet))
         .route("/api/auth/nodes", get(get_account_nodes).post(post_account_node))
+        .route("/api/auth/ecosystem", get(get_ecosystem))
+        .route("/api/auth/office/private-sessions", get(list_office_private).post(open_office_private))
+        .route("/api/auth/office/private-sessions/:id/messages", get(list_office_private_messages).post(post_office_private_message))
+        .route("/api/auth/nodes/:node_id/tool-receipt", get(get_node_tool_receipt))
         .route("/api/auth/nodes/:node_id", delete(delete_account_node))
         .route("/api/auth/node/claim-challenge", post(post_node_claim_challenge))
         .route("/api/auth/node/claim-commit", post(post_node_claim_commit))
+        .route("/api/node/contact", post(post_node_contact))
+        .route("/api/node/contact/:id/status", get(get_node_contact_status))
+        .route("/api/auth/node/contact-approve", post(post_node_contact_approve))
+        .route("/api/auth/nodes/:node_id/update", post(post_node_update_approve))
+        .route("/api/node/update/poll", post(post_node_update_poll))
+        .route("/api/node/ownership/status", post(post_node_ownership_status))
         .route("/api/auth/destinations", get(get_auth_destinations).post(post_auth_destination))
         .route("/api/auth/destinations/import", post(post_auth_destinations_import))
         .route("/api/auth/destinations/:destination_id", delete(delete_auth_destination))

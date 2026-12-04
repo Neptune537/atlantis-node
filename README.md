@@ -9,18 +9,14 @@ Production-grade, sovereign node core for the **Kuroshio Gyre** decentralized ec
 
 ---
 
-## ⚡ 1-Line Quickstart (Raspberry Pi / SBCs / Linux ARM64)
+## Atlantis node installation
 
-Install and start the complete Atlantis systemd daemon and node core in one line:
+For secured nodes, use the signed binary-only staging workflow in
+[hardware-bound installation](deploy/HARDWARE_BOUND_INSTALL.md). The legacy
+`scripts/install.sh` fetches an unverified `latest` artifact and is not a
+secured deployment path.
 
-```bash
-curl -sSL https://raw.githubusercontent.com/Neptune537/atlantis-node/master/scripts/install.sh | sudo bash
-```
-
-### For Merchant / POS Store Nodes:
-```bash
-curl -sSL https://raw.githubusercontent.com/Neptune537/atlantis-node/master/scripts/provision_store_node.sh | sudo bash
-```
+The legacy merchant provisioner also remains outside the secured install path.
 
 ---
 

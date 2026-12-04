@@ -1315,7 +1315,7 @@ struct LoraTelemetryStatusEntry {
     pub vaulted_private_location: Option<atlantis_protocol::PrivateLocationTelemetry>,
 }
 
-fn derive_lora_mesh_aead_key(key_vault: &home_node::network_vault::NetworkKeyVault) -> [u8; 32] {
+fn derive_lora_mesh_aead_key(key_vault: &home_node::network_vault::NetworkKeyVault) -> Result<[u8; 32], String> {
     use sha2::Digest;
 
     let seed = key_vault
@@ -1325,17 +1325,12 @@ fn derive_lora_mesh_aead_key(key_vault: &home_node::network_vault::NetworkKeyVau
                 .ok()
                 .filter(|v| !v.trim().is_empty())
         })
-        .or_else(|| {
-            std::env::var("ATLANTIS_VAULT_MASTER_KEY")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        })
-        .unwrap_or_else(|| "kuroshio-local-enclave".to_string());
+        .ok_or("LORA_MESH_AEAD_KEY must be provisioned in the vault or ATLANTIS_LORA_MESH_KEY")?;
 
     let mut hasher = sha2::Sha256::new();
     hasher.update(b"ATLANTIS_LORA_MESH_AEAD_KEY_V1:");
     hasher.update(seed.trim().as_bytes());
-    hasher.finalize().into()
+    Ok(hasher.finalize().into())
 }
 
 async fn post_lora_sovereign_uplink(
@@ -1501,7 +1496,7 @@ fn run_founding_guild_cli(args: &[String]) -> Result<i32, String> {
 
     let node_id = std::env::var("ATLANTIS_NODE_ID").unwrap_or_else(|_| "zero-rpi-node-01".to_string());
     let data_dir = resolve_atlantis_data_dir();
-    let vault = home_node::network_vault::NetworkKeyVault::new(&data_dir, &node_id);
+    let vault = home_node::network_vault::NetworkKeyVault::open_secure(&data_dir, &node_id)?;
     let issuer = home_node::founding_guild::load_or_init_campaign_identity(&vault, campaign_id)?;
     let db_path = std::path::PathBuf::from(&data_dir).join("founding-guild.sqlite");
     let mut store =
@@ -1606,15 +1601,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let initial_sys = sysinfo::System::new_all();
     let initial_components = sysinfo::Components::new_with_refreshed_list();
 
-    let key_vault = Arc::new(home_node::network_vault::NetworkKeyVault::new(
+    let key_vault = Arc::new(home_node::network_vault::NetworkKeyVault::open_secure(
         &data_dir,
         &home_node.consensus.node_id,
-    ));
+    )?);
     let maps_gateway = Arc::new(home_node::maps_gateway::MapsRenderGateway::new(
         &data_dir,
         Arc::clone(&key_vault),
     ));
-    let lora_aead_key = derive_lora_mesh_aead_key(&key_vault);
+    let lora_aead_key = derive_lora_mesh_aead_key(&key_vault)?;
     let lora_gate = RwLock::new(home_node::car_sentry::LoraMeshSecurityGate::new(lora_aead_key));
 
     let founding_guild_campaign_id = home_node::founding_guild::default_campaign_id();

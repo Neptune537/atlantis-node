@@ -69,6 +69,83 @@ pub struct NodeBrowserSession {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct OfficePrivateSession {
+    pub session_id: String,
+    pub owner_did: String,
+    pub requested_agent: String,
+    pub carousel_manager: String,
+    pub status: String,
+    pub created_at_s: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct OfficePrivateMessage {
+    pub id: i64,
+    pub session_id: String,
+    pub sender: String,
+    pub text: String,
+    pub sent_at_s: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct NodeContactProof {
+    pub node_id: String,
+    pub node_pubkey_hex: String,
+    pub nonce_hex: String,
+    pub timestamp_s: u64,
+    pub signature_hex: String,
+}
+
+impl NodeContactProof {
+    pub fn signing_message(&self) -> String {
+        format!("ATLANTIS-NODE-CONTACT-V1\n{}\n{}\n{}\n{}",
+            self.node_id, self.node_pubkey_hex, self.nonce_hex, self.timestamp_s)
+    }
+    pub fn verify(&self, now: u64) -> Result<(), String> {
+        if self.node_id.is_empty() || self.node_id.len() > 96
+            || !self.node_id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            || self.node_pubkey_hex.len() != 64 || self.nonce_hex.len() != 64
+            || !self.nonce_hex.bytes().all(|b| b.is_ascii_hexdigit())
+            || now.abs_diff(self.timestamp_s) > 120 {
+            return Err("Invalid node contact fields or timestamp".into());
+        }
+        let did = format!("did:atlantis:{}", self.node_pubkey_hex);
+        let key = atlantis_protocol::PearlEnclaveIdentity::verifying_key_from_did(&did)
+            .map_err(|e| e.to_string())?;
+        let raw = atlantis_protocol::hex_to_bytes(&self.signature_hex).map_err(|e| e.to_string())?;
+        let sig = ed25519_dalek::Signature::from_slice(&raw).map_err(|e| e.to_string())?;
+        use ed25519_dalek::Verifier;
+        key.verify(self.signing_message().as_bytes(), &sig).map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PendingNodeContact {
+    pub contact_id: String,
+    pub pairing_code: String,
+    pub expires_at_s: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ApprovedNodeUpdate {
+    pub manifest: atlantis_protocol::NodeReleaseManifest,
+    pub binary_url: String,
+    pub approved_at_s: u64,
+}
+
+/// Stable manager ownership is independent of the current host node or guest placement.
+pub fn office_carousel_manager(agent: &str) -> Option<&'static str> {
+    match agent.to_ascii_lowercase().as_str() {
+        "levi" => Some("levi"),
+        "sebastian" => Some("sebastian"),
+        "scuttle" => Some("scuttle"),
+        "ursula" => Some("ursula"),
+        "triton" => Some("triton"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct CombatProgression {
     pub principal_did: String,
     pub water_seal: bool,
@@ -334,6 +411,243 @@ const MAX_SCREENS_PER_NODE: usize = 8;
 const MAX_SAVED_DESTINATIONS_PER_ACCOUNT: usize = 64;
 
 impl SessionStore {
+    pub fn request_node_contact(&mut self, proof: &NodeContactProof, now: u64) -> Result<PendingNodeContact, String> {
+        proof.verify(now)?;
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        let claimed: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM node_claims WHERE node_id=?1)",
+            [&proof.node_id], |r| r.get(0)).map_err(|e| e.to_string())?;
+        if claimed { return Err("Node is already claimed".into()); }
+        tx.execute("DELETE FROM pending_node_contacts WHERE expires<=?1", [now]).map_err(|e| e.to_string())?;
+        let pending_count: i64 = tx.query_row("SELECT COUNT(*) FROM pending_node_contacts WHERE approved_owner IS NULL",
+            [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        if pending_count >= 1024 { return Err("Pending contact capacity reached".into()); }
+        let mut random = [0u8; 8];
+        SystemRandom::new().fill(&mut random).map_err(|_| "Random generator unavailable")?;
+        let pairing_code = atlantis_protocol::bytes_to_hex(&random);
+        let code_hash = format!("{:x}", Sha256::digest(pairing_code.as_bytes()));
+        let contact_id = uuid::Uuid::new_v4().to_string();
+        let expires = now + 600;
+        tx.execute("INSERT INTO pending_node_contacts(contact_id,code_hash,node_id,pubkey,nonce,expires,approved_owner) VALUES (?1,?2,?3,?4,?5,?6,NULL)",
+            params![contact_id, code_hash, proof.node_id, proof.node_pubkey_hex, proof.nonce_hex, expires])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(PendingNodeContact { contact_id, pairing_code, expires_at_s: expires })
+    }
+
+    pub fn approve_node_contact(&mut self, principal: &str, code: &str, now: u64) -> Result<AccountNodeRecord, String> {
+        let clean = code.trim().to_ascii_lowercase();
+        if clean.len() != 16 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Invalid pairing code".into());
+        }
+        let code_hash = format!("{:x}", Sha256::digest(clean.as_bytes()));
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        let contact: Option<(String, String, String)> = tx.query_row(
+            "SELECT contact_id,node_id,pubkey FROM pending_node_contacts WHERE code_hash=?1 AND expires>?2 AND approved_owner IS NULL",
+            params![code_hash, now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional().map_err(|e| e.to_string())?;
+        let (contact_id, node_id, pubkey) = contact.ok_or("Unknown, expired, or consumed pairing code")?;
+        let claimed: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM node_claims WHERE node_id=?1)",
+            [&node_id], |r| r.get(0)).map_err(|e| e.to_string())?;
+        if claimed { return Err("Node already claimed".into()); }
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM account_nodes WHERE principal=?1",
+            [principal], |r| r.get(0)).map_err(|e| e.to_string())?;
+        if count >= MAX_NODES_PER_ACCOUNT as i64 { return Err("Account node limit reached".into()); }
+        tx.execute("INSERT INTO node_claims(node_id,principal,pubkey,claimed_at) VALUES (?1,?2,?3,?4)",
+            params![node_id, principal, pubkey, now]).map_err(|e| e.to_string())?;
+        tx.execute("INSERT INTO account_nodes(principal,node_id,label,office_id,role,stream_signaling_url,status,cpu_usage_pct,ram_usage_pct,ecef_x,ecef_y,ecef_z,updated_at) VALUES (?1,?2,?3,'kuroshio_hq','Node',NULL,'CLAIMED',0,0,NULL,NULL,NULL,?4)",
+            params![principal, node_id, node_id, now]).map_err(|e| e.to_string())?;
+        tx.execute("UPDATE pending_node_contacts SET approved_owner=?1 WHERE contact_id=?2",
+            params![principal, contact_id]).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        self.list_account_nodes(principal)?.into_iter().find(|n| n.node_id == node_id)
+            .ok_or("Approved node record unavailable".into())
+    }
+
+    pub fn node_contact_approved(&self, contact_id: &str, now: u64) -> Result<bool, String> {
+        let result: Option<Option<String>> = self.db.query_row(
+            "SELECT approved_owner FROM pending_node_contacts WHERE contact_id=?1 AND expires>?2",
+            params![contact_id, now], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+        result.map(|owner| owner.is_some()).ok_or("Unknown or expired contact".into())
+    }
+
+    pub fn approve_node_update(&mut self, principal: &str, node_id: &str,
+        manifest: &atlantis_protocol::NodeReleaseManifest, binary_url: &str,
+        trusted_issuer: &str, now: u64) -> Result<ApprovedNodeUpdate, String> {
+        let pubkey = self.claimed_node_pubkey(principal, node_id)?
+            .ok_or("Node is not claimed by this account")?;
+        manifest.verify(trusted_issuer, principal, node_id, &pubkey,
+            &manifest.target_arch, now)?;
+        let url = reqwest::Url::parse(binary_url).map_err(|e| e.to_string())?;
+        if url.scheme() != "https" || url.host_str() != Some("tr7n7t7.com")
+            || url.port().is_some() || !url.path().starts_with("/releases/")
+            || url.query().is_some() || url.fragment().is_some()
+            || !url.username().is_empty() || url.password().is_some() {
+            return Err("Update URL must be a direct HTTPS release on tr7n7t7.com".into());
+        }
+        let json = serde_json::to_string(manifest).map_err(|e| e.to_string())?;
+        self.db.execute("INSERT INTO approved_node_updates(node_id,principal,manifest_json,binary_url,approved_at) VALUES (?1,?2,?3,?4,?5) \
+            ON CONFLICT(node_id) DO UPDATE SET principal=excluded.principal,manifest_json=excluded.manifest_json,binary_url=excluded.binary_url,approved_at=excluded.approved_at",
+            params![node_id, principal, json, binary_url, now]).map_err(|e| e.to_string())?;
+        Ok(ApprovedNodeUpdate { manifest: manifest.clone(), binary_url: binary_url.into(), approved_at_s: now })
+    }
+
+    pub fn poll_node_update(&mut self, proof: &NodeContactProof, now: u64) -> Result<Option<ApprovedNodeUpdate>, String> {
+        proof.verify(now)?;
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        let key: Option<String> = tx.query_row("SELECT pubkey FROM node_claims WHERE node_id=?1",
+            [&proof.node_id], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+        if key.as_deref() != Some(proof.node_pubkey_hex.as_str()) { return Err("Node key is not claimed".into()); }
+        tx.execute("DELETE FROM node_update_polls WHERE seen_at<?1", [now.saturating_sub(600)])
+            .map_err(|e| e.to_string())?;
+        tx.execute("INSERT INTO node_update_polls(nonce,node_id,seen_at) VALUES (?1,?2,?3)",
+            params![proof.nonce_hex, proof.node_id, now]).map_err(|_| "Update poll nonce already used")?;
+        let row: Option<(String, String, u64)> = tx.query_row(
+            "SELECT manifest_json,binary_url,approved_at FROM approved_node_updates WHERE node_id=?1",
+            [&proof.node_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional().map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        let Some((json, binary_url, approved_at_s)) = row else { return Ok(None); };
+        let manifest: atlantis_protocol::NodeReleaseManifest = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+        if now >= manifest.expires_at_s { return Ok(None); }
+        Ok(Some(ApprovedNodeUpdate { manifest, binary_url, approved_at_s }))
+    }
+    /// Called only after account authentication and an explicit enrollment action.
+    pub fn node_ownership_status(&mut self, proof: &NodeContactProof, now: u64) -> Result<Option<String>, String> {
+        proof.verify(now)?;
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM node_ownership_polls WHERE seen_at<?1", [now.saturating_sub(600)])
+            .map_err(|e| e.to_string())?;
+        tx.execute("INSERT INTO node_ownership_polls(nonce,node_id,seen_at) VALUES (?1,?2,?3)",
+            params![proof.nonce_hex, proof.node_id, now]).map_err(|_| "Ownership poll nonce already used")?;
+        let claim: Option<(String, String)> = tx.query_row("SELECT principal,pubkey FROM node_claims WHERE node_id=?1",
+            [&proof.node_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional().map_err(|e| e.to_string())?;
+        if claim.as_ref().is_some_and(|(_, key)| key != &proof.node_pubkey_hex) {
+            return Err("Node ID belongs to a different key".into());
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(claim.map(|(owner, _)| owner))
+    }
+
+    pub fn enroll_owner_ble_key(&mut self, principal: &str, pubkey_hex: &str, now: u64) -> Result<(), String> {
+        let did = format!("did:atlantis:{pubkey_hex}");
+        atlantis_protocol::PearlEnclaveIdentity::verifying_key_from_did(&did)
+            .map_err(|e| e.to_string())?;
+        self.db.execute("INSERT INTO owner_ble_keys(principal,pubkey,enrolled_at) VALUES (?1,?2,?3) \
+            ON CONFLICT(principal) DO UPDATE SET pubkey=excluded.pubkey,enrolled_at=excluded.enrolled_at",
+            params![principal, pubkey_hex, now]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn issue_owner_ble_challenge(&mut self, principal: &str, node_id: &str,
+        action_digest_hex: &str, now: u64) -> Result<atlantis_protocol::BleOwnerChallenge, String> {
+        if self.claimed_node_pubkey(principal, node_id)?.is_none() {
+            return Err("Node is not claimed by this account".into());
+        }
+        let enrolled: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM owner_ble_keys WHERE principal=?1)",
+            [principal], |r| r.get(0)).map_err(|e| e.to_string())?;
+        if !enrolled { return Err("No enrolled owner Bluetooth key".into()); }
+        let mut nonce = [0u8; 32];
+        SystemRandom::new().fill(&mut nonce).map_err(|_| "Random generator unavailable")?;
+        let challenge = atlantis_protocol::BleOwnerChallenge {
+            owner_did: principal.into(), node_id: node_id.into(),
+            action_digest_hex: action_digest_hex.into(),
+            nonce_hex: atlantis_protocol::bytes_to_hex(&nonce), expires_at_s: now + 120,
+        };
+        challenge.validate(now)?;
+        let payload = serde_json::to_string(&challenge).map_err(|e| e.to_string())?;
+        self.db.execute("INSERT INTO owner_ble_challenges(nonce,principal,node_id,expires,payload) VALUES (?1,?2,?3,?4,?5)",
+            params![challenge.nonce_hex, principal, node_id, challenge.expires_at_s, payload])
+            .map_err(|e| e.to_string())?;
+        Ok(challenge)
+    }
+
+    /// Internal local-BLE adapter path. Never expose `observed_authenticated_ble`
+    /// as a user-controlled HTTP request field.
+    pub fn consume_owner_ble_approval(&mut self, approval: &atlantis_protocol::BleOwnerApproval,
+        expected_action_digest: &str, observed_authenticated_ble: bool, now: u64) -> Result<(), String> {
+        let challenge = &approval.challenge;
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        let enrolled: Option<String> = tx.query_row("SELECT pubkey FROM owner_ble_keys WHERE principal=?1",
+            [&challenge.owner_did], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+        let enrolled = enrolled.ok_or("No enrolled owner Bluetooth key")?;
+        let stored: Option<String> = tx.query_row(
+            "SELECT payload FROM owner_ble_challenges WHERE nonce=?1 AND principal=?2 AND node_id=?3 AND expires>?4",
+            params![challenge.nonce_hex, challenge.owner_did, challenge.node_id, now], |r| r.get(0))
+            .optional().map_err(|e| e.to_string())?;
+        if stored.as_deref() != Some(serde_json::to_string(challenge).map_err(|e| e.to_string())?.as_str()) {
+            return Err("Unknown, expired, or consumed Bluetooth challenge".into());
+        }
+        approval.verify(&enrolled, &challenge.owner_did, &challenge.node_id,
+            expected_action_digest, &challenge.nonce_hex, observed_authenticated_ble, now)?;
+        tx.execute("DELETE FROM owner_ble_challenges WHERE nonce=?1", [&challenge.nonce_hex])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn open_office_private_session(&mut self, owner: &str, agent: &str,
+        first_message: &str, now: u64) -> Result<OfficePrivateSession, String> {
+        let manager = office_carousel_manager(agent).ok_or("Unknown office representative")?;
+        let text = first_message.trim();
+        if text.is_empty() || text.chars().count() > 2000 { return Err("Message must contain 1-2000 characters".into()); }
+        let id = uuid::Uuid::new_v4().to_string();
+        let session = OfficePrivateSession { session_id: id.clone(), owner_did: owner.into(),
+            requested_agent: manager.into(), carousel_manager: manager.into(),
+            status: "requested".into(), created_at_s: now };
+        let tx = self.db.transaction().map_err(|e| e.to_string())?;
+        tx.execute("INSERT INTO office_private_sessions VALUES (?1,?2,?3,?4,?5,?6)",
+            params![id, owner, manager, manager, "requested", now]).map_err(|e| e.to_string())?;
+        tx.execute("INSERT INTO office_private_messages(session_id,sender,text,sent_at) VALUES (?1,?2,?3,?4)",
+            params![id, "owner", text, now]).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(session)
+    }
+
+    pub fn list_office_private_sessions(&self, owner: &str) -> Result<Vec<OfficePrivateSession>, String> {
+        let mut stmt = self.db.prepare("SELECT session_id,owner,requested_agent,carousel_manager,status,created_at FROM office_private_sessions WHERE owner=?1 ORDER BY created_at DESC LIMIT 100")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([owner], |r| Ok(OfficePrivateSession {
+            session_id: r.get(0)?, owner_did: r.get(1)?, requested_agent: r.get(2)?,
+            carousel_manager: r.get(3)?, status: r.get(4)?, created_at_s: r.get(5)?,
+        })).map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn list_office_private_messages(&self, owner: &str, session_id: &str) -> Result<Vec<OfficePrivateMessage>, String> {
+        let belongs: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM office_private_sessions WHERE session_id=?1 AND owner=?2)",
+            params![session_id, owner], |r| r.get(0)).map_err(|e| e.to_string())?;
+        if !belongs { return Err("Session unavailable".into()); }
+        let mut stmt = self.db.prepare("SELECT id,session_id,sender,text,sent_at FROM office_private_messages WHERE session_id=?1 ORDER BY id LIMIT 500")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([session_id], |r| Ok(OfficePrivateMessage {
+            id: r.get(0)?, session_id: r.get(1)?, sender: r.get(2)?, text: r.get(3)?, sent_at_s: r.get(4)?,
+        })).map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn post_office_private_message(&mut self, owner: &str, session_id: &str,
+        text: &str, now: u64) -> Result<OfficePrivateMessage, String> {
+        let clean = text.trim();
+        if clean.is_empty() || clean.chars().count() > 2000 { return Err("Message must contain 1-2000 characters".into()); }
+        let tx = self.db.transaction().map_err(|e| e.to_string())?;
+        let belongs: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM office_private_sessions WHERE session_id=?1 AND owner=?2)",
+            params![session_id, owner], |r| r.get(0)).map_err(|e| e.to_string())?;
+        if !belongs { return Err("Session unavailable".into()); }
+        tx.execute("INSERT INTO office_private_messages(session_id,sender,text,sent_at) VALUES (?1,?2,?3,?4)",
+            params![session_id, "owner", clean, now]).map_err(|e| e.to_string())?;
+        let id = tx.last_insert_rowid();
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(OfficePrivateMessage { id, session_id: session_id.into(), sender: "owner".into(), text: clean.into(), sent_at_s: now })
+    }
+    /// Returns only a node key proven by the single-use claim flow, never an unverified inventory row.
+    pub fn claimed_node_pubkey(&self, principal: &str, node_id: &str) -> Result<Option<String>, String> {
+        self.db.query_row(
+            "SELECT pubkey FROM node_claims WHERE principal=?1 AND node_id=?2",
+            params![principal, node_id], |row| row.get(0),
+        ).optional().map_err(|e| e.to_string())
+    }
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref();
         #[cfg(unix)]
@@ -351,6 +665,15 @@ impl SessionStore {
                 expires INTEGER NOT NULL, last_seen INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS auth_accounts (
                 principal TEXT PRIMARY KEY, created INTEGER NOT NULL, last_login INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS office_private_sessions (
+                session_id TEXT PRIMARY KEY, owner TEXT NOT NULL,
+                requested_agent TEXT NOT NULL, carousel_manager TEXT NOT NULL,
+                status TEXT NOT NULL, created_at INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS office_private_owner ON office_private_sessions(owner, created_at);
+            CREATE TABLE IF NOT EXISTS office_private_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
+                sender TEXT NOT NULL, text TEXT NOT NULL, sent_at INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS office_private_message_session ON office_private_messages(session_id, id);
             CREATE TABLE IF NOT EXISTS account_planets (
                 principal TEXT PRIMARY KEY, planet_id TEXT NOT NULL UNIQUE, name TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS wallet_links (
@@ -361,6 +684,23 @@ impl SessionStore {
                 node_id TEXT PRIMARY KEY, principal TEXT NOT NULL, pubkey TEXT NOT NULL, claimed_at INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS node_claim_challenges (
                 nonce TEXT PRIMARY KEY, principal TEXT NOT NULL, node_id TEXT NOT NULL, expires INTEGER NOT NULL, payload TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS pending_node_contacts (
+                contact_id TEXT PRIMARY KEY, code_hash TEXT NOT NULL UNIQUE,
+                node_id TEXT NOT NULL, pubkey TEXT NOT NULL, nonce TEXT NOT NULL UNIQUE,
+                expires INTEGER NOT NULL, approved_owner TEXT);
+            CREATE TABLE IF NOT EXISTS approved_node_updates (
+                node_id TEXT PRIMARY KEY, principal TEXT NOT NULL,
+                manifest_json TEXT NOT NULL, binary_url TEXT NOT NULL,
+                approved_at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS node_update_polls (
+                nonce TEXT PRIMARY KEY, node_id TEXT NOT NULL, seen_at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS node_ownership_polls (
+                nonce TEXT PRIMARY KEY, node_id TEXT NOT NULL, seen_at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS owner_ble_keys (
+                principal TEXT PRIMARY KEY, pubkey TEXT NOT NULL, enrolled_at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS owner_ble_challenges (
+                nonce TEXT PRIMARY KEY, principal TEXT NOT NULL, node_id TEXT NOT NULL,
+                expires INTEGER NOT NULL, payload TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS club_presence (
                 principal TEXT PRIMARY KEY, scene TEXT NOT NULL, seen_at INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS club_messages (
@@ -1853,6 +2193,8 @@ mod tests {
         assert_eq!(claimed.node_id, "screen_pi_60");
         assert_eq!(claimed.principal_did, "did:atlantis:alice");
         assert_eq!(claimed.status, "CLAIMED");
+        assert_eq!(store.claimed_node_pubkey("did:atlantis:alice", "screen_pi_60").unwrap(), Some(node_pubkey.clone()));
+        assert!(store.claimed_node_pubkey("did:atlantis:bob", "screen_pi_60").unwrap().is_none());
 
         // Replay attempt fails
         assert!(matches!(
@@ -1874,5 +2216,89 @@ mod tests {
 
         drop(store);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn office_private_sessions_keep_requested_manager_and_owner_boundary() {
+        let mut store = SessionStore::open(":memory:").unwrap();
+        let session = store.open_office_private_session("owner", "Levi", "Please meet privately", 100).unwrap();
+        assert_eq!(session.requested_agent, "levi");
+        assert_eq!(session.carousel_manager, "levi");
+        assert_eq!(session.status, "requested");
+        assert!(store.list_office_private_messages("guest", &session.session_id).is_err());
+        assert!(store.post_office_private_message("guest", &session.session_id, "intrude", 101).is_err());
+        assert_eq!(store.list_office_private_messages("owner", &session.session_id).unwrap().len(), 1);
+        store.post_office_private_message("owner", &session.session_id, "Following up", 102).unwrap();
+        assert_eq!(store.list_office_private_messages("owner", &session.session_id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn bluetooth_owner_approval_is_single_use_and_requires_local_transport() {
+        let mut store = SessionStore::open(":memory:").unwrap();
+        store.db.execute("INSERT INTO node_claims(node_id,principal,pubkey,claimed_at) VALUES (?1,?2,?3,?4)",
+            params!["pi-1", "owner", "a".repeat(64), 100]).unwrap();
+        let phone = atlantis_protocol::PearlEnclaveIdentity::from_seed([4; 32]);
+        let phone_pubkey = phone.did().trim_start_matches("did:atlantis:");
+        store.enroll_owner_ble_key("owner", phone_pubkey, 100).unwrap();
+        let challenge = store.issue_owner_ble_challenge("owner", "pi-1", &"b".repeat(64), 101).unwrap();
+        let approval = atlantis_protocol::BleOwnerApproval::sign(challenge, &phone);
+        assert!(store.consume_owner_ble_approval(&approval, &"b".repeat(64), false, 102).is_err());
+        store.consume_owner_ble_approval(&approval, &"b".repeat(64), true, 102).unwrap();
+        assert!(store.consume_owner_ble_approval(&approval, &"b".repeat(64), true, 102).is_err());
+    }
+
+    #[test]
+    fn inbound_contact_requires_node_signature_and_owner_code_approval() {
+        use ed25519_dalek::Signer;
+        let mut store = SessionStore::open(":memory:").unwrap();
+        let device = atlantis_protocol::PearlEnclaveIdentity::from_seed([5; 32]);
+        let mut proof = NodeContactProof { node_id: "new-pi".into(),
+            node_pubkey_hex: device.did().trim_start_matches("did:atlantis:").into(),
+            nonce_hex: "a".repeat(64), timestamp_s: 100, signature_hex: String::new() };
+        proof.signature_hex = atlantis_protocol::bytes_to_hex(
+            &device.signing_key().sign(proof.signing_message().as_bytes()).to_bytes());
+        let mut tampered = proof.clone();
+        tampered.node_id = "other-pi".into();
+        assert!(store.request_node_contact(&tampered, 100).is_err());
+        let pending = store.request_node_contact(&proof, 100).unwrap();
+        assert!(!store.node_contact_approved(&pending.contact_id, 101).unwrap());
+        let record = store.approve_node_contact("owner", &pending.pairing_code, 101).unwrap();
+        assert_eq!(record.principal_did, "owner");
+        assert_eq!(record.status, "CLAIMED");
+        assert!(store.node_contact_approved(&pending.contact_id, 101).unwrap());
+        assert!(store.approve_node_contact("other", &pending.pairing_code, 102).is_err());
+        assert_eq!(store.claimed_node_pubkey("owner", "new-pi").unwrap(), Some(proof.node_pubkey_hex.clone()));
+        let mut status_proof = proof.clone();
+        status_proof.nonce_hex = "c".repeat(64);
+        status_proof.signature_hex = atlantis_protocol::bytes_to_hex(
+            &device.signing_key().sign(status_proof.signing_message().as_bytes()).to_bytes());
+        assert_eq!(store.node_ownership_status(&status_proof, 102).unwrap().as_deref(), Some("owner"));
+        assert!(store.node_ownership_status(&status_proof, 102).is_err());
+    }
+
+    #[test]
+    fn approved_update_is_scoped_to_owner_and_signed_node_poll() {
+        use ed25519_dalek::Signer;
+        let mut store = SessionStore::open(":memory:").unwrap();
+        let issuer = atlantis_protocol::PearlEnclaveIdentity::from_seed([6; 32]);
+        let node = atlantis_protocol::PearlEnclaveIdentity::from_seed([7; 32]);
+        let pubkey = node.did().trim_start_matches("did:atlantis:");
+        store.db.execute("INSERT INTO node_claims(node_id,principal,pubkey,claimed_at) VALUES ('pi-1','owner',?1,100)",
+            [pubkey]).unwrap();
+        let manifest = atlantis_protocol::NodeReleaseManifest::issue(&issuer, "owner".into(),
+            "pi-1".into(), pubkey.into(), "aarch64".into(), "1.0".into(), "a".repeat(64), 300).unwrap();
+        assert!(store.approve_node_update("other", "pi-1", &manifest,
+            "https://tr7n7t7.com/releases/one", issuer.did(), 100).is_err());
+        assert!(store.approve_node_update("owner", "pi-1", &manifest,
+            "https://evil.example/releases/one", issuer.did(), 100).is_err());
+        store.approve_node_update("owner", "pi-1", &manifest,
+            "https://tr7n7t7.com/releases/one", issuer.did(), 100).unwrap();
+        let mut proof = NodeContactProof { node_id: "pi-1".into(), node_pubkey_hex: pubkey.into(),
+            nonce_hex: "f".repeat(64), timestamp_s: 101, signature_hex: String::new() };
+        proof.signature_hex = atlantis_protocol::bytes_to_hex(
+            &node.signing_key().sign(proof.signing_message().as_bytes()).to_bytes());
+        let update = store.poll_node_update(&proof, 101).unwrap().unwrap();
+        assert_eq!(update.manifest.node_id, "pi-1");
+        assert!(store.poll_node_update(&proof, 101).is_err());
     }
 }

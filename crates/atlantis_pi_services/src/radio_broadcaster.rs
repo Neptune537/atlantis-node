@@ -32,8 +32,8 @@ use tower_http::cors::CorsLayer;
 use tracing::{info, warn};
 
 const CHUNK_BYTES: usize = 4096;
-const PREROLL_MAX_CHUNKS: usize = 24;
-const BROADCAST_CAPACITY: usize = 256;
+const PREROLL_MAX_CHUNKS: usize = 48;
+const BROADCAST_CAPACITY: usize = 512;
 const DEFAULT_BITRATE_BPS: u32 = 320_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +107,7 @@ pub struct TrackInfo {
 pub struct RadioStatus {
     pub status: String,
     pub live: bool,
+    pub shuffle: bool,
     pub stream: String,
     pub now_playing: TrackInfo,
     pub current_track: String,
@@ -144,6 +145,7 @@ struct RadioState {
     meta: RwLock<BroadcastMeta>,
     listeners_active: Arc<AtomicU32>,
     last_chunk_unix_ms: AtomicU64,
+    skip_notify: Arc<tokio::sync::Notify>,
 }
 
 struct ListenerGuard {
@@ -199,9 +201,87 @@ pub fn is_valid_mpeg_header(hdr: &[u8]) -> bool {
     version != 1 && layer != 0 && bitrate_idx != 0 && bitrate_idx != 0x0F && sample_rate_idx != 0x03
 }
 
+pub fn parse_mpeg_frame_info(hdr: &[u8]) -> Option<(u32, u32, usize, usize)> {
+    if !is_valid_mpeg_header(hdr) {
+        return None;
+    }
+    const MPEG1_L1_KBPS: [u32; 16] = [
+        0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0,
+    ];
+    const MPEG1_L2_KBPS: [u32; 16] = [
+        0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0,
+    ];
+    const MPEG1_L3_KBPS: [u32; 16] = [
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+    ];
+    const MPEG2_L1_KBPS: [u32; 16] = [
+        0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0,
+    ];
+    const MPEG2_L23_KBPS: [u32; 16] = [
+        0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
+    ];
+    const SAMPLE_RATES_V1: [u32; 3] = [44_100, 48_000, 32_000];
+    const SAMPLE_RATES_V2: [u32; 3] = [22_050, 24_000, 16_000];
+    const SAMPLE_RATES_V25: [u32; 3] = [11_025, 12_000, 8_000];
+
+    let version = (hdr[1] >> 3) & 0x03;
+    let layer = (hdr[1] >> 1) & 0x03;
+    let bitrate_idx = ((hdr[2] >> 4) & 0x0F) as usize;
+    let sample_rate_idx = ((hdr[2] >> 2) & 0x03) as usize;
+    let padding = ((hdr[2] >> 1) & 0x01) as usize;
+
+    let kbps = match (version, layer) {
+        (3, 3) => MPEG1_L1_KBPS[bitrate_idx],
+        (3, 2) => MPEG1_L2_KBPS[bitrate_idx],
+        (3, 1) => MPEG1_L3_KBPS[bitrate_idx],
+        (2 | 0, 3) => MPEG2_L1_KBPS[bitrate_idx],
+        (2 | 0, 2 | 1) => MPEG2_L23_KBPS[bitrate_idx],
+        _ => 0,
+    };
+    if kbps == 0 || sample_rate_idx >= 3 {
+        return None;
+    }
+
+    let sample_rate_hz = match version {
+        3 => SAMPLE_RATES_V1[sample_rate_idx],
+        2 => SAMPLE_RATES_V2[sample_rate_idx],
+        0 => SAMPLE_RATES_V25[sample_rate_idx],
+        _ => return None,
+    };
+
+    let bitrate_bps = kbps * 1000;
+    let (frame_size_bytes, samples_per_frame) = match (version, layer) {
+        (_, 3) => (
+            ((12 * bitrate_bps as usize) / sample_rate_hz as usize + padding) * 4,
+            384,
+        ),
+        (3, 2 | 1) | (2 | 0, 2) => (
+            (144 * bitrate_bps as usize) / sample_rate_hz as usize + padding,
+            1152,
+        ),
+        (2 | 0, 1) => (
+            (72 * bitrate_bps as usize) / sample_rate_hz as usize + padding,
+            576,
+        ),
+        _ => return None,
+    };
+
+    Some((bitrate_bps, sample_rate_hz, frame_size_bytes, samples_per_frame))
+}
+
 pub fn find_mpeg_frame_sync(data: &[u8]) -> usize {
     if data.len() < 4 {
         return 0;
+    }
+    for i in 0..=data.len() - 4 {
+        if let Some((_, _, frame_size, _)) = parse_mpeg_frame_info(&data[i..i + 4]) {
+            if frame_size >= 4
+                && i + frame_size + 4 <= data.len()
+                && is_valid_mpeg_header(&data[i + frame_size..i + frame_size + 4])
+            {
+                return i;
+            }
+        }
     }
     for i in 0..=data.len() - 4 {
         if is_valid_mpeg_header(&data[i..i + 4]) {
@@ -212,36 +292,59 @@ pub fn find_mpeg_frame_sync(data: &[u8]) -> usize {
 }
 
 pub fn parse_mpeg_bitrate_bps(hdr: &[u8]) -> Option<u32> {
-    if !is_valid_mpeg_header(hdr) {
-        return None;
-    }
-    const MPEG1_L3_KBPS: [u32; 16] = [
-        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
-    ];
-    const MPEG2_L3_KBPS: [u32; 16] = [
-        0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
-    ];
-    let version = (hdr[1] >> 3) & 0x03;
-    let layer = (hdr[1] >> 1) & 0x03;
-    let bitrate_idx = ((hdr[2] >> 4) & 0x0F) as usize;
-    let kbps = match (version, layer) {
-        (3, 1) => MPEG1_L3_KBPS[bitrate_idx],
-        (2 | 0, 1) => MPEG2_L3_KBPS[bitrate_idx],
-        _ => 0,
-    };
-    if kbps > 0 {
-        Some(kbps * 1000)
-    } else {
-        None
-    }
+    parse_mpeg_frame_info(hdr).map(|(bitrate_bps, _, _, _)| bitrate_bps)
 }
 
 pub fn prepare_mp3_frames(raw: &[u8]) -> (Vec<u8>, u32) {
     let no_v2 = skip_id3v2_header(raw);
     let clean = strip_id3v1_tail(no_v2);
     let sync = find_mpeg_frame_sync(clean);
-    let payload = &clean[sync..];
-    let bitrate_bps = parse_mpeg_bitrate_bps(payload).unwrap_or(DEFAULT_BITRATE_BPS);
+    let mut payload = &clean[sync..];
+
+    if payload.len() >= 4 {
+        if let Some((_, _, first_frame_size, _)) = parse_mpeg_frame_info(&payload[..4]) {
+            if first_frame_size >= 4
+                && payload.len() >= first_frame_size + 4
+                && is_valid_mpeg_header(&payload[first_frame_size..first_frame_size + 4])
+            {
+                let first_frame = &payload[..first_frame_size];
+                if first_frame
+                    .windows(4)
+                    .any(|w| w == b"Xing" || w == b"Info" || w == b"VBRI")
+                {
+                    payload = &payload[first_frame_size..];
+                }
+            }
+        }
+    }
+
+    let mut offset = 0usize;
+    let mut frames_walked = 0usize;
+    let mut total_frame_bytes = 0usize;
+    let mut total_duration_secs = 0.0f64;
+
+    while offset + 4 <= payload.len() && frames_walked < 4000 {
+        let Some((_, sample_rate_hz, frame_size, samples_per_frame)) =
+            parse_mpeg_frame_info(&payload[offset..offset + 4])
+        else {
+            break;
+        };
+        if frame_size < 4 || offset + frame_size > payload.len() {
+            break;
+        }
+        total_frame_bytes += frame_size;
+        total_duration_secs += (samples_per_frame as f64) / (sample_rate_hz as f64);
+        frames_walked += 1;
+        offset += frame_size;
+    }
+
+    let bitrate_bps = if frames_walked >= 2 && total_duration_secs > 0.0 {
+        (((total_frame_bytes as f64 * 8.0) / total_duration_secs).round() as u32)
+            .clamp(32_000, 320_000)
+    } else {
+        parse_mpeg_bitrate_bps(payload).unwrap_or(DEFAULT_BITRATE_BPS)
+    };
+
     (payload.to_vec(), bitrate_bps)
 }
 
@@ -298,12 +401,44 @@ async fn push_chunk(state: &RadioState, chunk: Bytes) {
     let _ = state.tx.send(chunk);
 }
 
+pub fn shuffle_tracks(tracks: &mut [PathBuf], seed_extra: u64, last_played: Option<&Path>) {
+    let len = tracks.len();
+    if len <= 1 {
+        return;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let mut state = nanos ^ ((std::process::id() as u64) << 32) ^ seed_extra;
+    if state == 0 {
+        state = 0x9e37_79b9_7f4a_7c15;
+    }
+    let mut next_u64 = || {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    for i in (1..len).rev() {
+        let j = (next_u64() as usize) % (i + 1);
+        tracks.swap(i, j);
+    }
+    if tracks.first().map(|p| p.as_path()) == last_played {
+        tracks.swap(0, len - 1);
+    }
+}
+
 async fn run_broadcaster(state: Arc<RadioState>) {
-    let mut track_index: usize = 0;
+    let mut shuffle_bag: VecDeque<PathBuf> = VecDeque::new();
+    let mut last_played: Option<PathBuf> = None;
+    let mut cycle_counter: u64 = 0;
 
     loop {
         let tracks = scan_mp3_assets(&state.media_dirs);
         if tracks.is_empty() {
+            shuffle_bag.clear();
             {
                 let mut meta = state.meta.write().await;
                 meta.current_track = "awaiting-music-catalog".to_string();
@@ -314,9 +449,18 @@ async fn run_broadcaster(state: Arc<RadioState>) {
             continue;
         }
 
-        let selected = &tracks[track_index % tracks.len()];
-        track_index = track_index.wrapping_add(1);
-        let track_name = format_track_label(selected);
+        if shuffle_bag.is_empty() {
+            let mut bag = tracks.clone();
+            cycle_counter = cycle_counter.wrapping_add(1);
+            shuffle_tracks(&mut bag, cycle_counter, last_played.as_deref());
+            shuffle_bag = VecDeque::from(bag);
+        }
+
+        let Some(selected) = shuffle_bag.pop_front() else {
+            continue;
+        };
+        last_played = Some(selected.clone());
+        let track_name = format_track_label(&selected);
         let playlist_entries: Vec<PlaylistEntry> = tracks
             .iter()
             .map(|p| PlaylistEntry {
@@ -325,7 +469,7 @@ async fn run_broadcaster(state: Arc<RadioState>) {
             })
             .collect();
 
-        match tokio::fs::read(selected).await {
+        match tokio::fs::read(&selected).await {
             Ok(raw) => {
                 let (frames, bitrate_bps) = prepare_mp3_frames(&raw);
                 if frames.is_empty() {
@@ -340,7 +484,7 @@ async fn run_broadcaster(state: Arc<RadioState>) {
                     meta.bitrate_bps = bitrate_bps;
                 }
                 info!(
-                    "Broadcasting 24/7 Siren Radio track '{}' ({} kbps, {} bytes)",
+                    "Broadcasting 24/7 Siren Radio track '{}' [shuffle] ({} kbps, {} bytes)",
                     track_name,
                     bitrate_bps / 1000,
                     frames.len()
@@ -352,8 +496,15 @@ async fn run_broadcaster(state: Arc<RadioState>) {
                 ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
                 for chunk in frames.chunks(CHUNK_BYTES) {
-                    ticker.tick().await;
-                    push_chunk(&state, Bytes::copy_from_slice(chunk)).await;
+                    tokio::select! {
+                        _ = ticker.tick() => {
+                            push_chunk(&state, Bytes::copy_from_slice(chunk)).await;
+                        }
+                        _ = state.skip_notify.notified() => {
+                            info!("Skipping to next random Siren Radio track on request");
+                            break;
+                        }
+                    }
                 }
             }
             Err(err) => {
@@ -425,6 +576,7 @@ async fn get_status(State(state): State<Arc<RadioState>>) -> Json<serde_json::Va
     Json(serde_json::json!({
         "status": "online",
         "live": true,
+        "shuffle": true,
         "stream": "live.mp3",
         "last_chunk_timestamp": last_chunk_timestamp,
         "chunk_idle_secs": chunk_idle_secs,
@@ -443,14 +595,23 @@ async fn get_status(State(state): State<Arc<RadioState>>) -> Json<serde_json::Va
     }))
 }
 
+fn escape_html(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
 async fn get_web_player_page(State(state): State<Arc<RadioState>>) -> Html<String> {
     let daughter = SirenDaughter::current_utc();
     let meta = state.meta.read().await.clone();
     Html(format!(
-        r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Seven Daughters 24/7 Siren Radio</title></head><body style="background:#070b14;color:#e2e8f0;font-family:system-ui,sans-serif;padding:2rem;"><h1>Seven Daughters 24/7 Siren Radio (Pure Rust)</h1><p>Host: <strong>{}</strong> | Track: <strong>{}</strong> | Tracks indexed: {}</p><audio controls autoplay src="/live.mp3"></audio></body></html>"#,
-        daughter.title(),
-        meta.current_track,
+        r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Seven Daughters 24/7 Siren Radio</title></head><body style="margin:0;background:#070b14;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;padding:2rem;display:flex;justify-content:center;"><main style="max-width:560px;width:100%;background:#0e171b;border:1px solid #233b47;border-radius:16px;padding:1.5rem 1.75rem;"><p style="margin:0 0 0.4rem;color:#5beaf2;font-size:0.8rem;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;">Siren Frequency • Shuffle: ON</p><h1 style="margin:0 0 0.6rem;font-size:1.5rem;color:#9cf8ff;">Seven Daughters 24/7 Siren Radio</h1><p style="margin:0 0 0.4rem;color:#cbd5e1;">Host: <strong>{}</strong></p><p style="margin:0 0 0.4rem;color:#cbd5e1;">Current Track: <strong>{}</strong></p><p style="margin:0 0 0.9rem;color:#94a3b8;font-size:0.9rem;">Tracks indexed: {} &bull; {} kbps</p><audio controls autoplay src="/live.mp3" style="width:100%;max-width:520px;margin:1rem 0;"></audio><form method="post" action="/api/shuffle" style="margin-top:0.5rem;display:flex;gap:0.75rem;flex-wrap:wrap;align-items:center;"><button type="submit" style="padding:0.65rem 1.1rem;border-radius:10px;border:1px solid #5beaf2;background:#132a36;color:#9cf8ff;font-weight:700;cursor:pointer;">🎲 Skip to Next Random Track</button><a href="/live.mp3" style="color:#ff82dc;font-size:0.9rem;text-decoration:none;">Direct /live.mp3 stream &rarr;</a></form></main></body></html>"#,
+        escape_html(daughter.title()),
+        escape_html(&meta.current_track),
         meta.playlist.len(),
+        meta.bitrate_bps / 1000,
     ))
 }
 
@@ -463,8 +624,29 @@ async fn get_crates_compat(State(state): State<Arc<RadioState>>) -> Json<serde_j
     Json(serde_json::json!({ "status": "ok", "tracks": meta.playlist }))
 }
 
-async fn post_control_compat(Json(body): Json<serde_json::Value>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "status": "ok", "accepted": body }))
+async fn post_control_compat(
+    State(state): State<Arc<RadioState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Json<serde_json::Value> {
+    let skipped = matches!(
+        body.get("action").and_then(|v| v.as_str()),
+        Some("random" | "shuffle" | "skip" | "next")
+    );
+    if skipped {
+        state.skip_notify.notify_one();
+    }
+    Json(serde_json::json!({ "status": "ok", "skipped": skipped, "accepted": body }))
+}
+
+async fn post_shuffle(State(state): State<Arc<RadioState>>) -> Response {
+    state.skip_notify.notify_one();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::SEE_OTHER;
+    response
+        .headers_mut()
+        .insert(header::LOCATION, HeaderValue::from_static("/"));
+    response
 }
 
 async fn post_crossfader_compat(Json(body): Json<serde_json::Value>) -> Json<serde_json::Value> {
@@ -591,6 +773,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
         listeners_active: Arc::new(AtomicU32::new(0)),
         last_chunk_unix_ms: AtomicU64::new(now_unix_ms()),
+        skip_notify: Arc::new(tokio::sync::Notify::new()),
     });
 
     tokio::spawn(run_broadcaster(Arc::clone(&state)));
@@ -604,6 +787,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/events", get(get_events_compat))
         .route("/api/crates", get(get_crates_compat))
         .route("/api/control", post(post_control_compat))
+        .route("/api/shuffle", post(post_shuffle))
         .route("/api/crossfader", post(post_crossfader_compat))
         .route("/live.mp3", get(get_live_stream))
         .route("/stream", get(get_live_stream))
@@ -673,5 +857,46 @@ mod tests {
             Some("none")
         );
         assert!(headers.get(header::CONTENT_LENGTH).is_none());
+    }
+
+    #[test]
+    fn test_vbr_xing_header_frame_skipped_and_true_bitrate_computed() {
+        // 64 kbps MPEG-1 Layer III @ 44.1 kHz (0xFF 0xFB 0x50 0x00) => frame size = 208 bytes
+        let xing_size = (144 * 64_000usize) / 44_100;
+        let mut xing_frame = vec![0u8; xing_size];
+        xing_frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x50, 0x00]);
+        xing_frame[36..40].copy_from_slice(b"Xing");
+
+        // 256 kbps MPEG-1 Layer III @ 44.1 kHz (0xFF 0xFB 0xD0 0x00) => frame size = 835 bytes
+        let audio_size = (144 * 256_000usize) / 44_100;
+        let mut audio_frame = vec![0xAAu8; audio_size];
+        audio_frame[..4].copy_from_slice(&[0xFF, 0xFB, 0xD0, 0x00]);
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&xing_frame);
+        raw.extend_from_slice(&audio_frame);
+        raw.extend_from_slice(&audio_frame);
+        raw.extend_from_slice(&audio_frame);
+
+        let (frames, bitrate_bps) = prepare_mp3_frames(&raw);
+        assert_eq!(frames.len(), audio_size * 3);
+        assert_eq!(&frames[..4], &[0xFF, 0xFB, 0xD0, 0x00]);
+        assert!((255_500..=256_500).contains(&bitrate_bps), "got {bitrate_bps}");
+    }
+
+    #[test]
+    fn test_shuffle_tracks_randomizes_and_avoids_immediate_repeat() {
+        let base: Vec<PathBuf> = (0..16).map(|i| PathBuf::from(format!("track_{i:02}.mp3"))).collect();
+        let mut shuffled = base.clone();
+        shuffle_tracks(&mut shuffled, 42, None);
+        assert_eq!(shuffled.len(), base.len());
+        assert_ne!(shuffled, base);
+
+        for seed in 1..25u64 {
+            let last = PathBuf::from("track_07.mp3");
+            let mut next_cycle = base.clone();
+            shuffle_tracks(&mut next_cycle, seed, Some(last.as_path()));
+            assert_ne!(next_cycle.first().unwrap(), &last);
+        }
     }
 }

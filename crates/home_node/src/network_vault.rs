@@ -13,7 +13,9 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
-use tracing::{info, warn};
+use tracing::warn;
+#[cfg(test)]
+use tracing::info;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,6 +157,28 @@ fn derive_master_key(node_id: &str) -> [u8; 32] {
     key
 }
 
+fn secure_master_key(node_id: &str) -> Result<[u8; 32], String> {
+    let credential_path = std::env::var("CREDENTIALS_DIRECTORY")
+        .ok().map(|dir| Path::new(&dir).join("atlantis-vault-master-key"))
+        .or_else(|| std::env::var("ATLANTIS_VAULT_MASTER_KEY_FILE").ok().map(PathBuf::from))
+        .ok_or("A provisioned vault credential file is required")?;
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = std::fs::metadata(&credential_path).map_err(|e| e.to_string())?;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err("Vault credential file must not be readable by group or others".into());
+        }
+    }
+    let secret = std::fs::read(&credential_path).map_err(|e| format!("Vault credential unavailable: {e}"))?;
+    if secret.len() < 32 { return Err("Vault credential must contain at least 32 random bytes".into()); }
+    let mut hasher = Sha256::new();
+    hasher.update(b"kuroshio-network-vault-secure-v1:");
+    hasher.update(&secret);
+    hasher.update(b":");
+    hasher.update(node_id.as_bytes());
+    Ok(hasher.finalize().into())
+}
+
 fn load_or_init_cluster_token(data_dir: &str) -> String {
     if let Ok(env_tok) = std::env::var("ATLANTIS_VAULT_TOKEN") {
         let trimmed = env_tok.trim();
@@ -228,6 +252,69 @@ pub fn is_lan_or_loopback_url(url: &str) -> bool {
 }
 
 impl NetworkKeyVault {
+    /// Protected deployment path: key material comes from a provisioned credential
+    /// file, never from machine-id or a compiled default. Existing ciphertext must
+    /// decrypt before services start, preventing accidental empty-vault overwrite.
+    pub fn open_secure(data_dir: &str, node_id: &str) -> Result<Self, String> {
+        let master_key = secure_master_key(node_id)?;
+        std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+        let enc_file_path = Path::new(data_dir).join("cluster_vault.enc.json");
+        if Path::new(data_dir).join("cluster_vault.json").exists() {
+            return Err("Plaintext legacy vault requires an explicit offline migration".into());
+        }
+        let vault = Self { data_dir: data_dir.into(), enc_file_path,
+            master_key, cluster_token: load_or_init_cluster_token(data_dir),
+            cache: RwLock::new(HashMap::new()) };
+        if !Path::new(data_dir).join(".vault_cluster_token").exists() {
+            return Err("Cluster token could not be persisted".into());
+        }
+        if vault.enc_file_path.exists() {
+            let bytes = std::fs::read(&vault.enc_file_path).map_err(|e| e.to_string())?;
+            let envelope: EncryptedVaultEnvelope = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            let plaintext = vault.decrypt_envelope(&envelope)?;
+            *vault.cache.write().map_err(|e| e.to_string())? = plaintext.keys;
+        } else {
+            vault.persist_encrypted()?;
+        }
+        Ok(vault)
+    }
+
+    /// Offline, one-time migration from the previous machine-id/env-derived vault.
+    /// Leaves a restricted encrypted backup and never writes plaintext to disk.
+    pub fn migrate_legacy_to_secure(data_dir: &str, node_id: &str) -> Result<(), String> {
+        if Path::new(data_dir).join("cluster_vault.json").exists() {
+            return Err("Plaintext legacy vault needs separate manual handling".into());
+        }
+        let path = Path::new(data_dir).join("cluster_vault.enc.json");
+        let backup = Path::new(data_dir).join("cluster_vault.enc.legacy.bak");
+        if !path.exists() || backup.exists() {
+            return Err("Encrypted legacy vault missing or migration backup already exists".into());
+        }
+        let old_seed_available = std::env::var("ATLANTIS_VAULT_MASTER_KEY").ok().is_some_and(|v| !v.trim().is_empty())
+            || std::fs::read_to_string("/etc/machine-id").ok().is_some_and(|v| !v.trim().is_empty());
+        if !old_seed_available { return Err("Legacy vault seed unavailable".into()); }
+        let old_bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+        let envelope: EncryptedVaultEnvelope = serde_json::from_slice(&old_bytes).map_err(|e| e.to_string())?;
+        let old_vault = Self { data_dir: data_dir.into(), enc_file_path: path.clone(),
+            master_key: derive_master_key(node_id), cluster_token: String::new(),
+            cache: RwLock::new(HashMap::new()) };
+        let plaintext = old_vault.decrypt_envelope(&envelope)?;
+        let new_key = secure_master_key(node_id)?;
+        let mut backup_file = std::fs::OpenOptions::new().write(true).create_new(true)
+            .open(&backup).map_err(|e| e.to_string())?;
+        set_restrictive_permissions(&backup);
+        use std::io::Write;
+        backup_file.write_all(&old_bytes).map_err(|e| e.to_string())?;
+        backup_file.sync_all().map_err(|e| e.to_string())?;
+        drop(backup_file);
+        let new_vault = Self { data_dir: data_dir.into(), enc_file_path: path,
+            master_key: new_key, cluster_token: String::new(),
+            cache: RwLock::new(plaintext.keys) };
+        new_vault.persist_encrypted()?;
+        Self::open_secure(data_dir, node_id).map(|_| ())
+    }
+
+    #[cfg(test)]
     pub fn new(data_dir: &str, node_id: &str) -> Self {
         let _ = std::fs::create_dir_all(data_dir);
         let enc_file_path = Path::new(data_dir).join("cluster_vault.enc.json");
@@ -269,6 +356,7 @@ impl NetworkKeyVault {
         diff == 0
     }
 
+    #[cfg(test)]
     fn load_or_migrate(&self, legacy_file_path: &Path) {
         if self.enc_file_path.exists() {
             if let Ok(bytes) = std::fs::read(&self.enc_file_path) {
@@ -382,7 +470,15 @@ impl NetworkKeyVault {
             ciphertext_hex: hex_encode(&ciphertext),
         };
         let bytes = serde_json::to_vec_pretty(&env).map_err(|e| e.to_string())?;
-        std::fs::write(&self.enc_file_path, bytes).map_err(|e| e.to_string())?;
+        let temporary = self.enc_file_path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true)
+            .open(&temporary).map_err(|e| e.to_string())?;
+        set_restrictive_permissions(&temporary);
+        file.write_all(&bytes).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        drop(file);
+        std::fs::rename(&temporary, &self.enc_file_path).map_err(|e| e.to_string())?;
         set_restrictive_permissions(&self.enc_file_path);
         Ok(())
     }
@@ -539,6 +635,7 @@ impl NetworkKeyVault {
 #[cfg(test)]
 mod tests {
     use super::*;
+    static CREDENTIAL_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir =
@@ -582,6 +679,48 @@ mod tests {
         assert_eq!(reloaded.get_key("GEMINI_API_KEY").as_deref(), Some(secret));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secure_vault_requires_provisioned_key_and_rejects_wrong_key() {
+        let _env_guard = CREDENTIAL_ENV_LOCK.lock().unwrap();
+        let dir = temp_dir("secure_key");
+        let first = dir.join("first.key");
+        let second = dir.join("second.key");
+        std::fs::write(&first, [7u8; 32]).unwrap();
+        std::fs::write(&second, [8u8; 32]).unwrap();
+        set_restrictive_permissions(&first);
+        set_restrictive_permissions(&second);
+        std::env::set_var("ATLANTIS_VAULT_MASTER_KEY_FILE", &first);
+        let vault = NetworkKeyVault::open_secure(dir.to_str().unwrap(), "secure-node").unwrap();
+        vault.set_key(SetKeyRequest { provider: "test".into(), key_name: "TEST_KEY".into(),
+            api_key: "private-value".into(), description: None }).unwrap();
+        drop(vault);
+        std::env::set_var("ATLANTIS_VAULT_MASTER_KEY_FILE", &second);
+        assert!(NetworkKeyVault::open_secure(dir.to_str().unwrap(), "secure-node").is_err());
+        std::env::remove_var("ATLANTIS_VAULT_MASTER_KEY_FILE");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_vault_migrates_without_plaintext_file() {
+        let _env_guard = CREDENTIAL_ENV_LOCK.lock().unwrap();
+        let dir = temp_dir("migrate");
+        let credential = dir.join("new.key");
+        std::fs::write(&credential, [11u8; 32]).unwrap();
+        set_restrictive_permissions(&credential);
+        let legacy = NetworkKeyVault::new(dir.to_str().unwrap(), "migration-node");
+        legacy.set_key(SetKeyRequest { provider: "test".into(), key_name: "MIGRATE_KEY".into(),
+            api_key: "migration-secret".into(), description: None }).unwrap();
+        drop(legacy);
+        std::env::set_var("ATLANTIS_VAULT_MASTER_KEY_FILE", &credential);
+        NetworkKeyVault::migrate_legacy_to_secure(dir.to_str().unwrap(), "migration-node").unwrap();
+        let secured = NetworkKeyVault::open_secure(dir.to_str().unwrap(), "migration-node").unwrap();
+        assert_eq!(secured.get_key("MIGRATE_KEY").as_deref(), Some("migration-secret"));
+        assert!(dir.join("cluster_vault.enc.legacy.bak").exists());
+        assert!(!dir.join("cluster_vault.json").exists());
+        std::env::remove_var("ATLANTIS_VAULT_MASTER_KEY_FILE");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
