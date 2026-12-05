@@ -35,6 +35,8 @@ const CHUNK_BYTES: usize = 4096;
 const PREROLL_MAX_CHUNKS: usize = 48;
 const BROADCAST_CAPACITY: usize = 512;
 const DEFAULT_BITRATE_BPS: u32 = 320_000;
+const DEFAULT_BULLETIN_DIR: &str = "/home/zero/siren-radio/broadcast_engine/bulletins";
+const SHORT_NEWS_COUNT: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SirenDaughter {
@@ -266,7 +268,12 @@ pub fn parse_mpeg_frame_info(hdr: &[u8]) -> Option<(u32, u32, usize, usize)> {
         _ => return None,
     };
 
-    Some((bitrate_bps, sample_rate_hz, frame_size_bytes, samples_per_frame))
+    Some((
+        bitrate_bps,
+        sample_rate_hz,
+        frame_size_bytes,
+        samples_per_frame,
+    ))
 }
 
 pub fn find_mpeg_frame_sync(data: &[u8]) -> usize {
@@ -434,10 +441,24 @@ async fn run_broadcaster(state: Arc<RadioState>) {
     let mut shuffle_bag: VecDeque<PathBuf> = VecDeque::new();
     let mut last_played: Option<PathBuf> = None;
     let mut cycle_counter: u64 = 0;
+    let mut songs_since_short = 0u8;
+    let mut short_news_index = 0usize;
+    let mut last_full_bulletin: Option<std::time::Instant> = None;
 
     loop {
         let tracks = scan_mp3_assets(&state.media_dirs);
-        if tracks.is_empty() {
+        let bulletin_dir = std::env::var_os("SIREN_BULLETIN_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_BULLETIN_DIR));
+        let full = bulletin_dir.join("weekly_bulletin.mp3");
+        let short = bulletin_dir.join(format!("short_news_{short_news_index}.mp3"));
+        let full_due = full.is_file()
+            && last_full_bulletin
+                .map(|at| at.elapsed() >= Duration::from_secs(3600))
+                .unwrap_or(true);
+        let short_due =
+            songs_since_short >= 3 && short_news_index < SHORT_NEWS_COUNT && short.is_file();
+        if tracks.is_empty() && !full_due && !short_due {
             shuffle_bag.clear();
             {
                 let mut meta = state.meta.write().await;
@@ -456,10 +477,15 @@ async fn run_broadcaster(state: Arc<RadioState>) {
             shuffle_bag = VecDeque::from(bag);
         }
 
-        let Some(selected) = shuffle_bag.pop_front() else {
+        let Some(selected) = (if full_due {
+            Some(full.clone())
+        } else if short_due {
+            Some(short.clone())
+        } else {
+            shuffle_bag.pop_front()
+        }) else {
             continue;
         };
-        last_played = Some(selected.clone());
         let track_name = format_track_label(&selected);
         let playlist_entries: Vec<PlaylistEntry> = tracks
             .iter()
@@ -495,6 +521,7 @@ async fn run_broadcaster(state: Arc<RadioState>) {
                 let mut ticker = tokio::time::interval(Duration::from_millis(base_chunk_ms));
                 ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
+                let mut completed = true;
                 for chunk in frames.chunks(CHUNK_BYTES) {
                     tokio::select! {
                         _ = ticker.tick() => {
@@ -502,8 +529,23 @@ async fn run_broadcaster(state: Arc<RadioState>) {
                         }
                         _ = state.skip_notify.notified() => {
                             info!("Skipping to next random Siren Radio track on request");
+                            completed = false;
                             break;
                         }
+                    }
+                }
+                if full_due {
+                    last_full_bulletin = Some(std::time::Instant::now());
+                    songs_since_short = 0;
+                    short_news_index = 0;
+                    shuffle_bag.clear();
+                } else if short_due {
+                    songs_since_short = 0;
+                    short_news_index += 1;
+                } else {
+                    last_played = Some(selected.clone());
+                    if completed {
+                        songs_since_short = songs_since_short.saturating_add(1);
                     }
                 }
             }
@@ -674,12 +716,7 @@ async fn get_live_stream(State(state): State<Arc<RadioState>>) -> Response {
     let guard = ListenerGuard::acquire(Arc::clone(&state.listeners_active));
     let rx = state.tx.subscribe();
     let mut preroll = state.preroll.read().await.clone();
-    let is_wav = state
-        .meta
-        .read()
-        .await
-        .current_track
-        .ends_with(".wav");
+    let is_wav = state.meta.read().await.current_track.ends_with(".wav");
     let content_type = if is_wav { "audio/wav" } else { "audio/mpeg" };
 
     if !is_wav {
@@ -741,11 +778,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             media_dirs.push(PathBuf::from(env_dir));
         }
     }
-    media_dirs.push(PathBuf::from("/home/zero/siren-radio/broadcast_engine/audio_output/music"));
-    media_dirs.push(PathBuf::from("/home/zero/siren-radio/broadcast_engine/audio_output/music/liked_pool"));
-    media_dirs.push(PathBuf::from("/home/zero/siren-radio/broadcast_engine/audio_output/hourly_news"));
+    media_dirs.push(PathBuf::from(
+        "/home/zero/siren-radio/broadcast_engine/audio_output/music",
+    ));
+    media_dirs.push(PathBuf::from(
+        "/home/zero/siren-radio/broadcast_engine/audio_output/music/liked_pool",
+    ));
     media_dirs.push(PathBuf::from("/home/zero/siren-radio"));
-    media_dirs.push(PathBuf::from("/home/zero/projects/Kuroshio Gyre/audio_output"));
+    media_dirs.push(PathBuf::from(
+        "/home/zero/projects/Kuroshio Gyre/audio_output",
+    ));
 
     let (tx, _) = broadcast::channel::<Bytes>(BROADCAST_CAPACITY);
     let initial_tracks = scan_mp3_assets(&media_dirs);
@@ -831,9 +873,15 @@ mod tests {
     #[test]
     fn test_parse_mpeg1_layer3_320kbps_header() {
         // 0xFF 0xFB = MPEG-1 Layer III without CRC; 0xE0 = 320 kbps, 44.1 kHz
-        assert_eq!(parse_mpeg_bitrate_bps(&[0xFF, 0xFB, 0xE0, 0x00]), Some(320_000));
+        assert_eq!(
+            parse_mpeg_bitrate_bps(&[0xFF, 0xFB, 0xE0, 0x00]),
+            Some(320_000)
+        );
         // 0x90 = 128 kbps
-        assert_eq!(parse_mpeg_bitrate_bps(&[0xFF, 0xFB, 0x90, 0x00]), Some(128_000));
+        assert_eq!(
+            parse_mpeg_bitrate_bps(&[0xFF, 0xFB, 0x90, 0x00]),
+            Some(128_000)
+        );
         assert_eq!(parse_mpeg_bitrate_bps(&[0x00, 0x00, 0x00, 0x00]), None);
     }
 
@@ -853,7 +901,9 @@ mod tests {
             Some("cross-origin")
         );
         assert_eq!(
-            headers.get(header::ACCEPT_RANGES).and_then(|v| v.to_str().ok()),
+            headers
+                .get(header::ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok()),
             Some("none")
         );
         assert!(headers.get(header::CONTENT_LENGTH).is_none());
@@ -881,12 +931,17 @@ mod tests {
         let (frames, bitrate_bps) = prepare_mp3_frames(&raw);
         assert_eq!(frames.len(), audio_size * 3);
         assert_eq!(&frames[..4], &[0xFF, 0xFB, 0xD0, 0x00]);
-        assert!((255_500..=256_500).contains(&bitrate_bps), "got {bitrate_bps}");
+        assert!(
+            (255_500..=256_500).contains(&bitrate_bps),
+            "got {bitrate_bps}"
+        );
     }
 
     #[test]
     fn test_shuffle_tracks_randomizes_and_avoids_immediate_repeat() {
-        let base: Vec<PathBuf> = (0..16).map(|i| PathBuf::from(format!("track_{i:02}.mp3"))).collect();
+        let base: Vec<PathBuf> = (0..16)
+            .map(|i| PathBuf::from(format!("track_{i:02}.mp3")))
+            .collect();
         let mut shuffled = base.clone();
         shuffle_tracks(&mut shuffled, 42, None);
         assert_eq!(shuffled.len(), base.len());

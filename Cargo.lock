@@ -860,6 +860,7 @@ dependencies = [
  "crossterm",
  "ed25519-dalek",
  "futures-util",
+ "libc",
  "ratatui",
  "reqwest",
  "ring",
