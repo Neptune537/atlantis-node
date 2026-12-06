@@ -301,6 +301,111 @@ impl Default for AiModelRevolver {
                 0, // 0 = unlimited RPM
                 0, // 0 = unlimited RPD
             ),
+            // Offline MiniMax-H3 video via local ComfyUI (open weights under Comfy models/).
+            // Gated by COMFYUI_URL; chat spin skips via is_media_only_chamber().
+            RevolverChamber::new(
+                "minimax_h3",
+                "MiniMax-H3 Offline (ComfyUI)",
+                "MiniMax-H3",
+                "http://127.0.0.1:8188",
+                Some("COMFYUI_URL"),
+                10,
+                200,
+            ),
+            RevolverChamber::new(
+                "minimax_h3_image",
+                "MiniMax-H3-Image Offline (ComfyUI)",
+                "MiniMax-H3-Image",
+                "http://127.0.0.1:8188",
+                Some("COMFYUI_URL"),
+                10,
+                200,
+            ),
+            // Local/remote GPU ComfyUI tool. Same COMFYUI_URL gate; Pis point here, weights on GPU host.
+            RevolverChamber::new(
+                "comfyui",
+                "ComfyUI GPU Tool (offline)",
+                "ComfyUI",
+                "http://127.0.0.1:8188",
+                Some("COMFYUI_URL"),
+                30,
+                5000,
+            ),
+            // MiniMax-M4 chat MoE — open weights promised, not public yet (~TB-class).
+            // Explicit local runtime only (MINIMAX_M4_LOCAL_URL); excluded from free chat spin.
+            RevolverChamber::new(
+                "minimax_m4",
+                "MiniMax-M4 Offline Local",
+                "MiniMax-M4",
+                "http://127.0.0.1:11434/v1/chat/completions",
+                Some("MINIMAX_M4_LOCAL_URL"),
+                5,
+                100,
+            ),
+            // Local model-vault tools/models (paths via env; spin-excluded).
+            RevolverChamber::new(
+                "unlimited_svg",
+                "Unlimited-SVG Offline (baidu)",
+                "baidu/Unlimited-SVG",
+                "file://model-vault/Unlimited-SVG",
+                Some("UNLIMITED_SVG_PATH"),
+                5,
+                100,
+            ),
+            RevolverChamber::new(
+                "ben3",
+                "BEN3 Background Erase Offline",
+                "PramaLLC/BEN3",
+                "file://model-vault/BEN3/ben3.pth",
+                Some("BEN3_PATH"),
+                10,
+                500,
+            ),
+            RevolverChamber::new(
+                "anystitch",
+                "AnyStitch Panorama Offline",
+                "cecret3350/AnyStitch",
+                "file://model-vault/AnyStitch",
+                Some("ANYSTITCH_PATH"),
+                2,
+                50,
+            ),
+            RevolverChamber::new(
+                "lightnav",
+                "LightNav-0.5 Navigation Offline",
+                "LightOriginsHQ/LightNav-0.5",
+                "file://model-vault/LightNav-0.5",
+                Some("LIGHTNAV_PATH"),
+                5,
+                100,
+            ),
+            RevolverChamber::new(
+                "molmo3_4b",
+                "Molmo3-4B Offline VLM",
+                "allenai/Molmo3-4B",
+                "file://model-vault/Molmo3-4B",
+                Some("MOLMO3_4B_PATH"),
+                5,
+                100,
+            ),
+            RevolverChamber::new(
+                "visionpsy2",
+                "VisionPsy2-850M GGUF Offline",
+                "qvac/VisionPsy2-850M-GGUF",
+                "file://model-vault/VisionPsy2-850M-GGUF",
+                Some("VISIONPSY2_PATH"),
+                10,
+                500,
+            ),
+            RevolverChamber::new(
+                "velvetvoice",
+                "VelvetVoice TTS Offline",
+                "YatharthS/VelvetVoice",
+                "file://model-vault/VelvetVoice",
+                Some("VELVETVOICE_PATH"),
+                10,
+                1000,
+            ),
         ];
 
         let gemini_fallback = RevolverChamber::new(
@@ -318,6 +423,42 @@ impl Default for AiModelRevolver {
             current_cylinder_index: 0,
             gemini_fallback,
         }
+    }
+}
+
+/// Chambers excluded from free chat spin (Comfy media/tools + vault VLMs/tools + pending M4).
+pub fn is_media_only_chamber(slot_id: &str) -> bool {
+    matches!(
+        slot_id,
+        "minimax_h3"
+            | "minimax_h3_image"
+            | "comfyui"
+            | "minimax_m4"
+            | "unlimited_svg"
+            | "ben3"
+            | "anystitch"
+            | "lightnav"
+            | "molmo3_4b"
+            | "visionpsy2"
+            | "velvetvoice"
+    )
+}
+
+/// Modality label for media/tool / explicit-offline chambers (chat spin still skips these).
+pub fn media_chamber_modality(slot_id: &str) -> &'static str {
+    match slot_id {
+        "minimax_h3" => "video",
+        "minimax_h3_image" => "image",
+        "comfyui" => "tool",
+        "minimax_m4" => "chat_offline_pending",
+        "unlimited_svg" => "image_to_svg",
+        "ben3" => "bg_remove",
+        "anystitch" => "panorama_stitch",
+        "lightnav" => "embodied_nav",
+        "molmo3_4b" => "vlm_grounding",
+        "visionpsy2" => "vlm_edge_gguf",
+        "velvetvoice" => "tts",
+        _ => "media",
     }
 }
 
@@ -353,6 +494,9 @@ impl AiModelRevolver {
         // Try every chamber starting from current_cylinder_index (taking turns)
         for offset in 0..total {
             let idx = (self.current_cylinder_index + offset) % total;
+            if is_media_only_chamber(&self.chambers[idx].slot_id) {
+                continue;
+            }
             if self.chambers[idx].is_available(now_secs) {
                 self.chambers[idx].record_fire(now_secs);
                 // Advance cylinder to next chamber for subsequent call
@@ -403,6 +547,9 @@ impl AiModelRevolver {
         let mut best: Option<(usize, f64, usize)> = None;
 
         for idx in 0..total {
+            if is_media_only_chamber(&self.chambers[idx].slot_id) {
+                continue;
+            }
             if !self.chambers[idx].is_available(now_secs) {
                 continue;
             }
@@ -731,10 +878,27 @@ mod tests {
         let mut revolver = AiModelRevolver::default();
         let now_secs = 100_000;
 
-        // Verify loaded chambers (including NVIDIA NIM and HF Inference Router)
-        assert_eq!(revolver.chambers.len(), 7);
+        // NIM, HF, MiniMax H3/H3-Image/Comfy/M4 + vault tools (Unlimited-SVG/BEN3/…)
+        assert_eq!(revolver.chambers.len(), 18);
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "nvidia_nim"));
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "hf_router"));
+        assert!(revolver.chambers.iter().any(|c| c.slot_id == "minimax_h3"));
+        assert!(revolver.chambers.iter().any(|c| c.slot_id == "minimax_h3_image"));
+        assert!(revolver.chambers.iter().any(|c| c.slot_id == "comfyui"));
+        assert!(revolver.chambers.iter().any(|c| c.slot_id == "minimax_m4"));
+        assert!(revolver.chambers.iter().any(|c| c.slot_id == "unlimited_svg"));
+        assert!(revolver.chambers.iter().any(|c| c.slot_id == "ben3"));
+        assert!(revolver.chambers.iter().any(|c| c.slot_id == "visionpsy2"));
+        assert!(revolver.chambers.iter().any(|c| c.slot_id == "velvetvoice"));
+        assert!(is_media_only_chamber("minimax_h3"));
+        assert!(is_media_only_chamber("comfyui"));
+        assert!(is_media_only_chamber("minimax_m4"));
+        assert!(is_media_only_chamber("ben3"));
+        assert!(is_media_only_chamber("velvetvoice"));
+        assert_eq!(media_chamber_modality("minimax_h3_image"), "image");
+        assert_eq!(media_chamber_modality("minimax_m4"), "chat_offline_pending");
+        assert_eq!(media_chamber_modality("unlimited_svg"), "image_to_svg");
+        assert_eq!(media_chamber_modality("velvetvoice"), "tts");
 
         // Turn 1: Fires chamber 0 (groq_llama70b)
         let fire1 = revolver.spin_and_fire(now_secs);
@@ -854,5 +1018,21 @@ mod tests {
         assert_eq!(first.chamber.slot_id, "cloudflare_llama");
         let second = revolver.spin_and_fire(now_secs);
         assert_eq!(second.chamber.slot_id, "ollama_local");
+    }
+
+    #[test]
+    fn test_minimax_h3_media_chamber_skipped_by_chat_spin() {
+        let mut revolver = AiModelRevolver::default();
+        let now_secs = 500_000;
+        for c in &mut revolver.chambers {
+            if c.slot_id != "minimax_h3" {
+                c.status = ChamberStatus::Unconfigured;
+            } else {
+                c.status = ChamberStatus::Ready;
+            }
+        }
+        let fire = revolver.spin_and_fire(now_secs);
+        assert!(fire.is_gemini_fallback);
+        assert_ne!(fire.chamber.slot_id, "minimax_h3");
     }
 }
