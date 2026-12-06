@@ -873,6 +873,8 @@ async fn get_models() -> Json<Value> {
         ("allenai/Molmo3-4B".to_string(), "vault-vlm-pending"),
         ("visionpsy2".to_string(), "vault-vlm-gguf"),
         ("VisionPsy2-850M".to_string(), "vault-vlm-gguf"),
+        ("velvetvoice".to_string(), "vault-tts"),
+        ("VelvetVoice".to_string(), "vault-tts"),
     ]);
 
     let mut seen = std::collections::HashSet::new();
@@ -890,6 +892,7 @@ async fn get_models() -> Json<Value> {
                 "vault-embodied-nav" => "embodied_nav",
                 "vault-vlm-pending" => "vlm_grounding_pending",
                 "vault-vlm-gguf" => "vlm_edge_gguf",
+                "vault-tts" => "tts",
                 _ => "chat",
             };
             data.push(json!({
@@ -1477,6 +1480,37 @@ fn default_model_vault_root() -> std::path::PathBuf {
     std::path::PathBuf::from("/home/zero/projects/Kuroshio Gyre/data/model-vault")
 }
 
+fn vault_dir_has_weight_files(path: &Path, recurse_one_level: bool) -> bool {
+    let is_weight = |n: &str| {
+        let n = n.to_lowercase();
+        n.ends_with(".safetensors")
+            || n.ends_with(".gguf")
+            || n.ends_with(".pth")
+            || n.ends_with(".pt")
+            || n == "config.json"
+    };
+    let Ok(rd) = std::fs::read_dir(path) else {
+        return false;
+    };
+    for entry in rd.filter_map(|e| e.ok()) {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if entry.path().is_file() && is_weight(&name) {
+            return true;
+        }
+        if recurse_one_level && entry.path().is_dir() {
+            if let Ok(sub) = std::fs::read_dir(entry.path()) {
+                for child in sub.filter_map(|e| e.ok()) {
+                    let cn = child.file_name().to_string_lossy().to_string();
+                    if child.path().is_file() && is_weight(&cn) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// When vault assets exist on disk, export path envs so chambers leave Unconfigured.
 fn bind_model_vault_path_envs() {
     let root = default_model_vault_root();
@@ -1487,6 +1521,7 @@ fn bind_model_vault_path_envs() {
         ("LIGHTNAV_PATH", "LightNav-0.5"),
         ("MOLMO3_4B_PATH", "Molmo3-4B"),
         ("VISIONPSY2_PATH", "VisionPsy2-850M-GGUF"),
+        ("VELVETVOICE_PATH", "VelvetVoice"),
     ];
     for (env_name, rel) in bindings {
         if non_empty_env(env_name).is_some() {
@@ -1500,30 +1535,15 @@ fn bind_model_vault_path_envs() {
             if env_name == "ANYSTITCH_PATH" {
                 path.join("stitch.py").is_file() || path.join("README.md").is_file()
             } else if env_name == "MOLMO3_4B_PATH" {
-                // Skip empty placeholder dirs — require safetensors/GGUF.
-                std::fs::read_dir(&path)
-                    .ok()
-                    .map(|rd| {
-                        rd.filter_map(|e| e.ok())
-                            .any(|e| {
-                                let n = e.file_name().to_string_lossy().to_lowercase();
-                                n.ends_with(".safetensors") || n.ends_with(".gguf") || n.ends_with(".pth")
-                            })
-                    })
-                    .unwrap_or(false)
+                // Skip empty placeholder dirs — require top-level safetensors/GGUF.
+                vault_dir_has_weight_files(&path, false)
+            } else if env_name == "VELVETVOICE_PATH" {
+                // Weights live one level down (tts_backbone/*.pt, text_normalizer/*.gguf).
+                path.join("tts_backbone/velvet_small.pt").is_file()
+                    || path.join("tts_backbone/velvet_mini.pt").is_file()
+                    || vault_dir_has_weight_files(&path, true)
             } else {
-                std::fs::read_dir(&path)
-                    .ok()
-                    .map(|rd| {
-                        rd.filter_map(|e| e.ok()).any(|e| {
-                            let n = e.file_name().to_string_lossy().to_lowercase();
-                            n.ends_with(".safetensors")
-                                || n.ends_with(".gguf")
-                                || n.ends_with(".pth")
-                                || n == "config.json"
-                        })
-                    })
-                    .unwrap_or(false)
+                vault_dir_has_weight_files(&path, true)
             }
         } else {
             false
@@ -3160,6 +3180,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("lightnav", "LIGHTNAV_PATH"),
         ("molmo3_4b", "MOLMO3_4B_PATH"),
         ("visionpsy2", "VISIONPSY2_PATH"),
+        ("velvetvoice", "VELVETVOICE_PATH"),
     ] {
         if let Some(c) = revolver.chambers.iter_mut().find(|c| c.slot_id == slot) {
             if let Some(path) = non_empty_env(env_name) {

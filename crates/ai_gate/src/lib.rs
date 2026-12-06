@@ -397,6 +397,15 @@ impl Default for AiModelRevolver {
                 10,
                 500,
             ),
+            RevolverChamber::new(
+                "velvetvoice",
+                "VelvetVoice TTS Offline",
+                "YatharthS/VelvetVoice",
+                "file://model-vault/VelvetVoice",
+                Some("VELVETVOICE_PATH"),
+                10,
+                1000,
+            ),
         ];
 
         let gemini_fallback = RevolverChamber::new(
@@ -431,6 +440,7 @@ pub fn is_media_only_chamber(slot_id: &str) -> bool {
             | "lightnav"
             | "molmo3_4b"
             | "visionpsy2"
+            | "velvetvoice"
     )
 }
 
@@ -447,6 +457,7 @@ pub fn media_chamber_modality(slot_id: &str) -> &'static str {
         "lightnav" => "embodied_nav",
         "molmo3_4b" => "vlm_grounding",
         "visionpsy2" => "vlm_edge_gguf",
+        "velvetvoice" => "tts",
         _ => "media",
     }
 }
@@ -868,7 +879,7 @@ mod tests {
         let now_secs = 100_000;
 
         // NIM, HF, MiniMax H3/H3-Image/Comfy/M4 + vault tools (Unlimited-SVG/BEN3/…)
-        assert_eq!(revolver.chambers.len(), 17);
+        assert_eq!(revolver.chambers.len(), 18);
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "nvidia_nim"));
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "hf_router"));
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "minimax_h3"));
@@ -878,13 +889,16 @@ mod tests {
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "unlimited_svg"));
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "ben3"));
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "visionpsy2"));
+        assert!(revolver.chambers.iter().any(|c| c.slot_id == "velvetvoice"));
         assert!(is_media_only_chamber("minimax_h3"));
         assert!(is_media_only_chamber("comfyui"));
         assert!(is_media_only_chamber("minimax_m4"));
         assert!(is_media_only_chamber("ben3"));
+        assert!(is_media_only_chamber("velvetvoice"));
         assert_eq!(media_chamber_modality("minimax_h3_image"), "image");
         assert_eq!(media_chamber_modality("minimax_m4"), "chat_offline_pending");
         assert_eq!(media_chamber_modality("unlimited_svg"), "image_to_svg");
+        assert_eq!(media_chamber_modality("velvetvoice"), "tts");
 
         // Turn 1: Fires chamber 0 (groq_llama70b)
         let fire1 = revolver.spin_and_fire(now_secs);
