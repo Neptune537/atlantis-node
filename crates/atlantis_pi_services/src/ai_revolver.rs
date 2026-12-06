@@ -2708,7 +2708,9 @@ async fn post_video_generation(
                 "available": key_present && status != ChamberStatus::Unconfigured,
                 "key_required": "MINIMAX_API_KEY",
                 "upstream_called": false,
-                "note": "Routing proof only; no MiniMax paid render was started."
+                "not_a_downloadable_gguf": true,
+                "orbit_lora_applies_here": false,
+                "note": "MINIMAX_API_KEY is a hosted API Bearer secret for api.minimax.io — not a chat GGUF / chat_selection model id. Orbit LoRA is Comfy-side only (see /v1/tools/comfyui)."
             })),
         )
             .into_response();
@@ -2724,6 +2726,7 @@ async fn post_video_generation(
                 "status": format!("{:?}", status),
                 "key_required": "MINIMAX_API_KEY",
                 "vault_hint": "POST http://127.0.0.1:8081/api/vault/keys with provider=minimax key_name=MINIMAX_API_KEY",
+                "not_a_downloadable_gguf": true,
                 "dry_run": false
             })),
         )
@@ -2963,7 +2966,18 @@ async fn post_comfyui_tool(
                 "probe_error": probe_error,
                 "key_required": "COMFYUI_URL",
                 "upstream_prompt_submitted": false,
-                "note": "Set COMFYUI_URL in env or Atlantis vault (e.g. http://10.0.0.237:8188). Do not install heavy Comfy stacks on Pi RAM; point at workstation/GPU Comfy when available."
+                "orbit_lora": {
+                    "id": "minimax_h3_360_orbit_lora",
+                    "hf_repo": "pablodawson/MiniMax-H3-360-Orbit-LoRA",
+                    "file": "minimax_h3_flf2v_lora_v1.safetensors",
+                    "size_approx": "~155 MiB",
+                    "comfy_relative_path": "models/loras/minimax_h3_flf2v_lora_v1.safetensors",
+                    "requires_base_approx": "~21 GiB Comfy-Org/MiniMax-H3 FL2VA pruned int8",
+                    "applies_to_hosted_minimax_api": false,
+                    "downloaded": false,
+                    "catalog": "carousel_rust_office/data/minimax_comfy_assets.json"
+                },
+                "note": "Set COMFYUI_URL in env or Atlantis vault (e.g. http://10.0.0.237:8188). Orbit LoRA is Comfy-side (not hosted MiniMax API). Do not install heavy Comfy/H3 base on Pi RAM; point Pis at workstation/GPU Comfy. No multi-GiB download without free-space check + Triton OK."
             })),
         )
             .into_response();
