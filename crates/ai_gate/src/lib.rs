@@ -301,6 +301,17 @@ impl Default for AiModelRevolver {
                 0, // 0 = unlimited RPM
                 0, // 0 = unlimited RPD
             ),
+            // MiniMax-H3 is a paid multimodal *video* chamber (not chat). Listed for pool/status;
+            // chat spin paths must skip it via is_media_only_chamber().
+            RevolverChamber::new(
+                "minimax_h3",
+                "MiniMax Video (H3)",
+                "MiniMax-H3",
+                "https://api.minimax.io/v2/video_generation",
+                Some("MINIMAX_API_KEY"),
+                10,
+                200,
+            ),
         ];
 
         let gemini_fallback = RevolverChamber::new(
@@ -319,6 +330,11 @@ impl Default for AiModelRevolver {
             gemini_fallback,
         }
     }
+}
+
+/// Chambers that must never be selected for chat/completions spin (video/image/media APIs).
+pub fn is_media_only_chamber(slot_id: &str) -> bool {
+    matches!(slot_id, "minimax_h3" | "minimax_h3_image")
 }
 
 impl AiModelRevolver {
@@ -353,6 +369,9 @@ impl AiModelRevolver {
         // Try every chamber starting from current_cylinder_index (taking turns)
         for offset in 0..total {
             let idx = (self.current_cylinder_index + offset) % total;
+            if is_media_only_chamber(&self.chambers[idx].slot_id) {
+                continue;
+            }
             if self.chambers[idx].is_available(now_secs) {
                 self.chambers[idx].record_fire(now_secs);
                 // Advance cylinder to next chamber for subsequent call
@@ -403,6 +422,9 @@ impl AiModelRevolver {
         let mut best: Option<(usize, f64, usize)> = None;
 
         for idx in 0..total {
+            if is_media_only_chamber(&self.chambers[idx].slot_id) {
+                continue;
+            }
             if !self.chambers[idx].is_available(now_secs) {
                 continue;
             }
@@ -731,10 +753,12 @@ mod tests {
         let mut revolver = AiModelRevolver::default();
         let now_secs = 100_000;
 
-        // Verify loaded chambers (including NVIDIA NIM and HF Inference Router)
-        assert_eq!(revolver.chambers.len(), 7);
+        // Verify loaded chambers (including NVIDIA NIM, HF Router, MiniMax-H3 video)
+        assert_eq!(revolver.chambers.len(), 8);
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "nvidia_nim"));
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "hf_router"));
+        assert!(revolver.chambers.iter().any(|c| c.slot_id == "minimax_h3"));
+        assert!(is_media_only_chamber("minimax_h3"));
 
         // Turn 1: Fires chamber 0 (groq_llama70b)
         let fire1 = revolver.spin_and_fire(now_secs);
@@ -854,5 +878,21 @@ mod tests {
         assert_eq!(first.chamber.slot_id, "cloudflare_llama");
         let second = revolver.spin_and_fire(now_secs);
         assert_eq!(second.chamber.slot_id, "ollama_local");
+    }
+
+    #[test]
+    fn test_minimax_h3_media_chamber_skipped_by_chat_spin() {
+        let mut revolver = AiModelRevolver::default();
+        let now_secs = 500_000;
+        for c in &mut revolver.chambers {
+            if c.slot_id != "minimax_h3" {
+                c.status = ChamberStatus::Unconfigured;
+            } else {
+                c.status = ChamberStatus::Ready;
+            }
+        }
+        let fire = revolver.spin_and_fire(now_secs);
+        assert!(fire.is_gemini_fallback);
+        assert_ne!(fire.chamber.slot_id, "minimax_h3");
     }
 }

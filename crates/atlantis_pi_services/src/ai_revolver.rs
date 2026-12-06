@@ -8,10 +8,12 @@
 //! - Supports multimodal image/document inputs and live Server-Sent Events (`stream: true`)
 //! - Fetches API keys securely from the ChaCha20-Poly1305 Atlantis Cluster Vault (`:8081`)
 //!   using `X-Atlantis-Vault-Token`
-//! - Exposes `/health`, `/v1/health`, `/v1/models`, `/v1/chat/completions`, and `/chat/completions`
+//! - Exposes `/health`, `/v1/health`, `/v1/models`, `/v1/chat/completions`, `/chat/completions`,
+//!   and MiniMax-H3 video routes (`/v2/video_generation`, `/v1/media/chambers`)
 
 use ai_gate::{
-    AiModelRevolver, ChamberStatus, ChamberWeightProfile, RevolverChamber, RevolverFireResult,
+    is_media_only_chamber, AiModelRevolver, ChamberStatus, ChamberWeightProfile, RevolverChamber,
+    RevolverFireResult,
 };
 use axum::{
     extract::{DefaultBodyLimit, State},
@@ -797,11 +799,14 @@ async fn get_health(State(state): State<Arc<GatewayState>>) -> Json<RevolverHeal
     let total = rev.chambers.len();
     let current_slot = summary
         .iter()
-        .find(|(_, status, _, _, avail)| *avail && *status == ChamberStatus::Ready)
+        .find(|(slot_id, status, _, _, avail)| {
+            *avail && *status == ChamberStatus::Ready && !is_media_only_chamber(slot_id)
+        })
         .map(|(slot_id, ..)| slot_id.clone())
         .or_else(|| {
             rev.chambers
                 .get(rev.current_cylinder_index)
+                .filter(|c| !is_media_only_chamber(&c.slot_id))
                 .map(|c| c.slot_id.clone())
         })
         .unwrap_or_else(|| "gemini_free_tier".to_string());
@@ -850,16 +855,24 @@ async fn get_models() -> Json<Value> {
         ("kuroshio-local".to_string(), "kuroshio-rust-local"),
         ("kuroshio-edge".to_string(), "kuroshio-lan-edge"),
         (ollama_model, "ollama-local"),
+        ("MiniMax-H3".to_string(), "minimax-video"),
+        ("minimax_h3".to_string(), "minimax-video"),
     ]);
 
     let mut seen = std::collections::HashSet::new();
     let mut data = Vec::new();
     for (id, owned_by) in models {
         if seen.insert(id.clone()) {
+            let modality = if owned_by == "minimax-video" {
+                "video"
+            } else {
+                "chat"
+            };
             data.push(json!({
                 "id": id,
                 "object": "model",
-                "owned_by": owned_by
+                "owned_by": owned_by,
+                "modality": modality
             }));
         }
     }
@@ -1376,6 +1389,16 @@ async fn try_invoke_chamber(
     chamber: &RevolverChamber,
     payload: &ChatCompletionRequest,
 ) -> Result<(String, String), (u16, String)> {
+    if is_media_only_chamber(&chamber.slot_id) {
+        return Err((
+            400,
+            format!(
+                "Chamber {} ({}) is media-only; use POST /v2/video_generation (dry_run supported). Not a chat LLM.",
+                chamber.slot_id, chamber.model_name
+            ),
+        ));
+    }
+
     if chamber.slot_id == "gemini_free_tier" {
         return invoke_gemini_interactions(&chamber.model_name, payload).await;
     }
@@ -1840,7 +1863,10 @@ async fn try_free_tier_chambers(
         let mut rev = state.revolver.lock().await;
         let mut count = 0usize;
         for c in &mut rev.chambers {
-            if c.slot_id != "ollama_local" && c.is_available(now) {
+            if c.slot_id != "ollama_local"
+                && !is_media_only_chamber(&c.slot_id)
+                && c.is_available(now)
+            {
                 count += 1;
             }
         }
@@ -1856,7 +1882,10 @@ async fn try_free_tier_chambers(
             }
         };
         let slot_id = fire_result.chamber.slot_id.clone();
-        if slot_id == "ollama_local" || fire_result.is_gemini_fallback {
+        if slot_id == "ollama_local"
+            || is_media_only_chamber(&slot_id)
+            || fire_result.is_gemini_fallback
+        {
             let mut rev = state.revolver.lock().await;
             rev.rollback_chamber_fire(&slot_id);
             continue;
@@ -2259,7 +2288,7 @@ async fn resolve_non_streaming(
         .unwrap_or_else(|| "status".to_string());
 
     let reply_content = format!(
-        "Kuroshio Revolver offline fallback [{}]: no upstream API credentials or local Ollama endpoint answered for prompt \"{}\". Store GEMINI_API_KEY, NVIDIA_API_KEY, HF_TOKEN, GROQ_API_KEY, CLOUDFLARE_API_TOKEN, OPENROUTER_API_KEY, OPENAI_API_KEY, or XAI_API_KEY in the Atlantis Vault (:8081/api/vault/keys) or start Ollama on 127.0.0.1:11434.",
+        "Kuroshio Revolver offline fallback [{}]: no upstream API credentials or local Ollama endpoint answered for prompt \"{}\". Store GEMINI_API_KEY, NVIDIA_API_KEY, HF_TOKEN, GROQ_API_KEY, CLOUDFLARE_API_TOKEN, OPENROUTER_API_KEY, OPENAI_API_KEY, or XAI_API_KEY in the Atlantis Vault (:8081/api/vault/keys) or start Ollama on 127.0.0.1:11434. Video chamber MiniMax-H3 uses MINIMAX_API_KEY via POST /v2/video_generation (not chat).",
         fallback.model_name,
         prompt_preview.trim()
     );
@@ -2522,6 +2551,178 @@ async fn post_chat_completion(
     (StatusCode::OK, Json(resp)).into_response()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoGenerationRequest {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub content: Option<Value>,
+    #[serde(default)]
+    pub resolution: Option<String>,
+    #[serde(default)]
+    pub duration: Option<u32>,
+    #[serde(default)]
+    pub ratio: Option<String>,
+    #[serde(default)]
+    pub generate_audio: Option<bool>,
+    /// When true, only verify chamber + key presence; do not call MiniMax (no paid render).
+    #[serde(default)]
+    pub dry_run: Option<bool>,
+}
+
+fn minimax_h3_chamber<'a>(rev: &'a AiModelRevolver) -> Option<&'a RevolverChamber> {
+    rev.chambers.iter().find(|c| c.slot_id == "minimax_h3")
+}
+
+async fn get_media_chambers(State(state): State<Arc<GatewayState>>) -> Json<Value> {
+    refresh_gateway_chamber_config(&state).await;
+    let now = now_epoch_secs();
+    let rev = state.revolver.lock().await;
+    let chambers: Vec<Value> = rev
+        .chambers
+        .iter()
+        .filter(|c| is_media_only_chamber(&c.slot_id))
+        .map(|c| {
+            let mut probe = c.clone();
+            let available = probe.is_available(now);
+            json!({
+                "id": c.slot_id,
+                "model": c.model_name,
+                "provider": c.provider_name,
+                "endpoint": c.endpoint_url,
+                "modality": "video",
+                "api_key_env": c.api_key_env_var,
+                "status": format!("{:?}", c.status),
+                "available": available,
+                "key_required": "MINIMAX_API_KEY",
+            })
+        })
+        .collect();
+    Json(json!({
+        "object": "media_chamber_list",
+        "default_chat_tier_unchanged": true,
+        "data": chambers
+    }))
+}
+
+async fn post_video_generation(
+    State(state): State<Arc<GatewayState>>,
+    Json(req): Json<VideoGenerationRequest>,
+) -> Response {
+    refresh_gateway_chamber_config(&state).await;
+    let dry_run = req.dry_run.unwrap_or(false);
+    let (chamber_snap, status) = {
+        let rev = state.revolver.lock().await;
+        match minimax_h3_chamber(&rev) {
+            Some(c) => (c.clone(), c.status),
+            None => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({
+                        "error": "minimax_h3 chamber missing from revolver pool",
+                        "chamber_id": "minimax_h3",
+                        "model": "MiniMax-H3"
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    let key_present = resolve_key("MINIMAX_API_KEY").await.is_some();
+    if dry_run {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "object": "video_generation_dry_run",
+                "chamber_id": chamber_snap.slot_id,
+                "model": chamber_snap.model_name,
+                "endpoint": chamber_snap.endpoint_url,
+                "modality": "video",
+                "key_present": key_present,
+                "status": format!("{:?}", status),
+                "available": key_present && status != ChamberStatus::Unconfigured,
+                "key_required": "MINIMAX_API_KEY",
+                "upstream_called": false,
+                "note": "Routing proof only; no MiniMax paid render was started."
+            })),
+        )
+            .into_response();
+    }
+
+    if !key_present || status == ChamberStatus::Unconfigured {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": "MiniMax-H3 chamber unavailable: MINIMAX_API_KEY missing from env/vault",
+                "chamber_id": "minimax_h3",
+                "model": "MiniMax-H3",
+                "status": format!("{:?}", status),
+                "key_required": "MINIMAX_API_KEY",
+                "vault_hint": "POST http://127.0.0.1:8081/api/vault/keys with provider=minimax key_name=MINIMAX_API_KEY",
+                "dry_run": false
+            })),
+        )
+            .into_response();
+    }
+
+    let model = req
+        .model
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| chamber_snap.model_name.clone());
+    let content = req.content.unwrap_or_else(|| {
+        json!([{ "type": "text", "text": "A calm ocean wave under soft daylight." }])
+    });
+    let body = json!({
+        "model": model,
+        "content": content,
+        "resolution": req.resolution.unwrap_or_else(|| "480P".to_string()),
+        "duration": req.duration.unwrap_or(5),
+        "ratio": req.ratio.unwrap_or_else(|| "16:9".to_string()),
+        "generate_audio": req.generate_audio.unwrap_or(false),
+    });
+
+    let Some(api_key) = resolve_key("MINIMAX_API_KEY").await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": "MINIMAX_API_KEY disappeared during request",
+                "key_required": "MINIMAX_API_KEY"
+            })),
+        )
+            .into_response();
+    };
+
+    let headers = [("Authorization", format!("Bearer {}", api_key))];
+    match post_via_curl_timeout(&chamber_snap.endpoint_url, &headers, &body.to_string(), 30).await
+    {
+        Ok((code, resp_body)) => {
+            let parsed: Value =
+                serde_json::from_str(&resp_body).unwrap_or_else(|_| json!({ "raw": resp_body }));
+            let http_status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
+            (
+                http_status,
+                Json(json!({
+                    "chamber_id": chamber_snap.slot_id,
+                    "model": model,
+                    "upstream_status": code,
+                    "result": parsed
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "error": e,
+                "chamber_id": chamber_snap.slot_id,
+                "model": model
+            })),
+        )
+            .into_response(),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
@@ -2579,6 +2780,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/v1/models", get(get_models))
         .route("/v1/budgets", get(get_budgets))
         .route("/v1/local/nodes", get(get_local_nodes))
+        .route("/v1/media/chambers", get(get_media_chambers))
+        .route("/v2/video_generation", post(post_video_generation))
         .route("/v1/chat/completions", post(post_chat_completion))
         .route("/chat/completions", post(post_chat_completion))
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))

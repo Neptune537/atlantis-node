@@ -270,7 +270,8 @@ Write high-performance pure Rust and Goose code adhering strictly to zero-GC mem
                 "openai": "OPENAI_API_KEY",
                 "groq": "GROQ_API_KEY",
                 "openrouter": "OPENROUTER_API_KEY",
-                "cloudflare": "CLOUDFLARE_API_TOKEN"
+                "cloudflare": "CLOUDFLARE_API_TOKEN",
+                "minimax": "MINIMAX_API_KEY"
             };
             const key_name = keyNameMap[provider] || `${provider.toUpperCase()}_API_KEY`;
             try {
