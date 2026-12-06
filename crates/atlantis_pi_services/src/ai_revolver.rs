@@ -863,6 +863,16 @@ async fn get_models() -> Json<Value> {
         ("comfyui".to_string(), "comfyui-tool"),
         ("MiniMax-M4".to_string(), "minimax-m4-offline"),
         ("minimax_m4".to_string(), "minimax-m4-offline"),
+        ("unlimited_svg".to_string(), "vault-image-to-svg"),
+        ("baidu/Unlimited-SVG".to_string(), "vault-image-to-svg"),
+        ("ben3".to_string(), "vault-bg-remove"),
+        ("PramaLLC/BEN3".to_string(), "vault-bg-remove"),
+        ("anystitch".to_string(), "vault-panorama"),
+        ("lightnav".to_string(), "vault-embodied-nav"),
+        ("molmo3_4b".to_string(), "vault-vlm-pending"),
+        ("allenai/Molmo3-4B".to_string(), "vault-vlm-pending"),
+        ("visionpsy2".to_string(), "vault-vlm-gguf"),
+        ("VisionPsy2-850M".to_string(), "vault-vlm-gguf"),
     ]);
 
     let mut seen = std::collections::HashSet::new();
@@ -874,6 +884,12 @@ async fn get_models() -> Json<Value> {
                 "comfyui-offline-image" => "image",
                 "comfyui-tool" => "tool",
                 "minimax-m4-offline" => "chat_offline_pending",
+                "vault-image-to-svg" => "image_to_svg",
+                "vault-bg-remove" => "bg_remove",
+                "vault-panorama" => "panorama_stitch",
+                "vault-embodied-nav" => "embodied_nav",
+                "vault-vlm-pending" => "vlm_grounding_pending",
+                "vault-vlm-gguf" => "vlm_edge_gguf",
                 _ => "chat",
             };
             data.push(json!({
@@ -1441,6 +1457,86 @@ async fn resolve_minimax_m4_local_url() -> Option<String> {
     resolve_key("MINIMAX_M4_LOCAL_URL")
         .await
         .map(|u| u.trim_end_matches('/').to_string())
+}
+
+fn default_model_vault_root() -> std::path::PathBuf {
+    if let Some(p) = non_empty_env("KUROSHIO_MODEL_VAULT") {
+        return std::path::PathBuf::from(p);
+    }
+    // Prefer Atlantis data dir sibling used on zero; fall back to relative.
+    let candidates = [
+        "/home/zero/projects/Kuroshio Gyre/data/model-vault",
+        "./data/model-vault",
+    ];
+    for c in candidates {
+        let p = std::path::PathBuf::from(c);
+        if p.is_dir() {
+            return p;
+        }
+    }
+    std::path::PathBuf::from("/home/zero/projects/Kuroshio Gyre/data/model-vault")
+}
+
+/// When vault assets exist on disk, export path envs so chambers leave Unconfigured.
+fn bind_model_vault_path_envs() {
+    let root = default_model_vault_root();
+    let bindings = [
+        ("UNLIMITED_SVG_PATH", "Unlimited-SVG"),
+        ("BEN3_PATH", "BEN3/ben3.pth"),
+        ("ANYSTITCH_PATH", "AnyStitch"),
+        ("LIGHTNAV_PATH", "LightNav-0.5"),
+        ("MOLMO3_4B_PATH", "Molmo3-4B"),
+        ("VISIONPSY2_PATH", "VisionPsy2-850M-GGUF"),
+    ];
+    for (env_name, rel) in bindings {
+        if non_empty_env(env_name).is_some() {
+            continue;
+        }
+        let path = root.join(rel);
+        let ready = if path.is_file() {
+            true
+        } else if path.is_dir() {
+            // Directory chambers need at least one weight-ish file, except AnyStitch (code+tooling).
+            if env_name == "ANYSTITCH_PATH" {
+                path.join("stitch.py").is_file() || path.join("README.md").is_file()
+            } else if env_name == "MOLMO3_4B_PATH" {
+                // Skip empty placeholder dirs — require safetensors/GGUF.
+                std::fs::read_dir(&path)
+                    .ok()
+                    .map(|rd| {
+                        rd.filter_map(|e| e.ok())
+                            .any(|e| {
+                                let n = e.file_name().to_string_lossy().to_lowercase();
+                                n.ends_with(".safetensors") || n.ends_with(".gguf") || n.ends_with(".pth")
+                            })
+                    })
+                    .unwrap_or(false)
+            } else {
+                std::fs::read_dir(&path)
+                    .ok()
+                    .map(|rd| {
+                        rd.filter_map(|e| e.ok()).any(|e| {
+                            let n = e.file_name().to_string_lossy().to_lowercase();
+                            n.ends_with(".safetensors")
+                                || n.ends_with(".gguf")
+                                || n.ends_with(".pth")
+                                || n == "config.json"
+                        })
+                    })
+                    .unwrap_or(false)
+            }
+        } else {
+            false
+        };
+        if ready {
+            std::env::set_var(env_name, path.to_string_lossy().as_ref());
+            info!(
+                "[AI Revolver] Bound {} => {}",
+                env_name,
+                path.display()
+            );
+        }
+    }
 }
 
 fn minimax_m4_chat_completions_url(base: &str) -> String {
@@ -3053,6 +3149,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(m4) = revolver.chambers.iter_mut().find(|c| c.slot_id == "minimax_m4") {
         if let Some(url) = non_empty_env("MINIMAX_M4_LOCAL_URL") {
             m4.endpoint_url = url.trim_end_matches('/').to_string();
+        }
+    }
+    // Bind Kuroshio model-vault paths into gate envs when local files exist (no secrets).
+    bind_model_vault_path_envs();
+    for (slot, env_name) in [
+        ("unlimited_svg", "UNLIMITED_SVG_PATH"),
+        ("ben3", "BEN3_PATH"),
+        ("anystitch", "ANYSTITCH_PATH"),
+        ("lightnav", "LIGHTNAV_PATH"),
+        ("molmo3_4b", "MOLMO3_4B_PATH"),
+        ("visionpsy2", "VISIONPSY2_PATH"),
+    ] {
+        if let Some(c) = revolver.chambers.iter_mut().find(|c| c.slot_id == slot) {
+            if let Some(path) = non_empty_env(env_name) {
+                c.endpoint_url = format!("file://{}", path);
+            }
         }
     }
     refresh_revolver_config(&mut revolver).await;

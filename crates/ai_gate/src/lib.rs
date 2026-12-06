@@ -342,6 +342,61 @@ impl Default for AiModelRevolver {
                 5,
                 100,
             ),
+            // Local model-vault tools/models (paths via env; spin-excluded).
+            RevolverChamber::new(
+                "unlimited_svg",
+                "Unlimited-SVG Offline (baidu)",
+                "baidu/Unlimited-SVG",
+                "file://model-vault/Unlimited-SVG",
+                Some("UNLIMITED_SVG_PATH"),
+                5,
+                100,
+            ),
+            RevolverChamber::new(
+                "ben3",
+                "BEN3 Background Erase Offline",
+                "PramaLLC/BEN3",
+                "file://model-vault/BEN3/ben3.pth",
+                Some("BEN3_PATH"),
+                10,
+                500,
+            ),
+            RevolverChamber::new(
+                "anystitch",
+                "AnyStitch Panorama Offline",
+                "cecret3350/AnyStitch",
+                "file://model-vault/AnyStitch",
+                Some("ANYSTITCH_PATH"),
+                2,
+                50,
+            ),
+            RevolverChamber::new(
+                "lightnav",
+                "LightNav-0.5 Navigation Offline",
+                "LightOriginsHQ/LightNav-0.5",
+                "file://model-vault/LightNav-0.5",
+                Some("LIGHTNAV_PATH"),
+                5,
+                100,
+            ),
+            RevolverChamber::new(
+                "molmo3_4b",
+                "Molmo3-4B Offline VLM",
+                "allenai/Molmo3-4B",
+                "file://model-vault/Molmo3-4B",
+                Some("MOLMO3_4B_PATH"),
+                5,
+                100,
+            ),
+            RevolverChamber::new(
+                "visionpsy2",
+                "VisionPsy2-850M GGUF Offline",
+                "qvac/VisionPsy2-850M-GGUF",
+                "file://model-vault/VisionPsy2-850M-GGUF",
+                Some("VISIONPSY2_PATH"),
+                10,
+                500,
+            ),
         ];
 
         let gemini_fallback = RevolverChamber::new(
@@ -362,11 +417,20 @@ impl Default for AiModelRevolver {
     }
 }
 
-/// Chambers excluded from free chat spin (Comfy media/tools + pending TB-class local LLMs).
+/// Chambers excluded from free chat spin (Comfy media/tools + vault VLMs/tools + pending M4).
 pub fn is_media_only_chamber(slot_id: &str) -> bool {
     matches!(
         slot_id,
-        "minimax_h3" | "minimax_h3_image" | "comfyui" | "minimax_m4"
+        "minimax_h3"
+            | "minimax_h3_image"
+            | "comfyui"
+            | "minimax_m4"
+            | "unlimited_svg"
+            | "ben3"
+            | "anystitch"
+            | "lightnav"
+            | "molmo3_4b"
+            | "visionpsy2"
     )
 }
 
@@ -377,6 +441,12 @@ pub fn media_chamber_modality(slot_id: &str) -> &'static str {
         "minimax_h3_image" => "image",
         "comfyui" => "tool",
         "minimax_m4" => "chat_offline_pending",
+        "unlimited_svg" => "image_to_svg",
+        "ben3" => "bg_remove",
+        "anystitch" => "panorama_stitch",
+        "lightnav" => "embodied_nav",
+        "molmo3_4b" => "vlm_grounding",
+        "visionpsy2" => "vlm_edge_gguf",
         _ => "media",
     }
 }
@@ -797,19 +867,24 @@ mod tests {
         let mut revolver = AiModelRevolver::default();
         let now_secs = 100_000;
 
-        // NIM, HF, MiniMax H3/H3-Image/Comfy + M4 offline-pending
-        assert_eq!(revolver.chambers.len(), 11);
+        // NIM, HF, MiniMax H3/H3-Image/Comfy/M4 + vault tools (Unlimited-SVG/BEN3/…)
+        assert_eq!(revolver.chambers.len(), 17);
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "nvidia_nim"));
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "hf_router"));
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "minimax_h3"));
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "minimax_h3_image"));
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "comfyui"));
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "minimax_m4"));
+        assert!(revolver.chambers.iter().any(|c| c.slot_id == "unlimited_svg"));
+        assert!(revolver.chambers.iter().any(|c| c.slot_id == "ben3"));
+        assert!(revolver.chambers.iter().any(|c| c.slot_id == "visionpsy2"));
         assert!(is_media_only_chamber("minimax_h3"));
         assert!(is_media_only_chamber("comfyui"));
         assert!(is_media_only_chamber("minimax_m4"));
+        assert!(is_media_only_chamber("ben3"));
         assert_eq!(media_chamber_modality("minimax_h3_image"), "image");
         assert_eq!(media_chamber_modality("minimax_m4"), "chat_offline_pending");
+        assert_eq!(media_chamber_modality("unlimited_svg"), "image_to_svg");
 
         // Turn 1: Fires chamber 0 (groq_llama70b)
         let fire1 = revolver.spin_and_fire(now_secs);
