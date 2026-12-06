@@ -301,35 +301,46 @@ impl Default for AiModelRevolver {
                 0, // 0 = unlimited RPM
                 0, // 0 = unlimited RPD
             ),
-            // MiniMax-H3 is a paid multimodal *video* chamber (not chat). Listed for pool/status;
-            // chat spin paths must skip it via is_media_only_chamber().
+            // Offline MiniMax-H3 video via local ComfyUI (open weights under Comfy models/).
+            // Gated by COMFYUI_URL; chat spin skips via is_media_only_chamber().
             RevolverChamber::new(
                 "minimax_h3",
-                "MiniMax Video (H3)",
+                "MiniMax-H3 Offline (ComfyUI)",
                 "MiniMax-H3",
-                "https://api.minimax.io/v2/video_generation",
-                Some("MINIMAX_API_KEY"),
+                "http://127.0.0.1:8188",
+                Some("COMFYUI_URL"),
                 10,
                 200,
             ),
             RevolverChamber::new(
                 "minimax_h3_image",
-                "MiniMax Image (H3)",
+                "MiniMax-H3-Image Offline (ComfyUI)",
                 "MiniMax-H3-Image",
-                "https://api.minimax.io/v1/images/generations",
-                Some("MINIMAX_API_KEY"),
+                "http://127.0.0.1:8188",
+                Some("COMFYUI_URL"),
                 10,
                 200,
             ),
-            // ComfyUI is a local/remote GPU tool (not chat). Gated by COMFYUI_URL in env/vault.
+            // Local/remote GPU ComfyUI tool. Same COMFYUI_URL gate; Pis point here, weights on GPU host.
             RevolverChamber::new(
                 "comfyui",
-                "ComfyUI GPU Tool",
+                "ComfyUI GPU Tool (offline)",
                 "ComfyUI",
                 "http://127.0.0.1:8188",
                 Some("COMFYUI_URL"),
                 30,
                 5000,
+            ),
+            // MiniMax-M4 chat MoE — open weights promised, not public yet (~TB-class).
+            // Explicit local runtime only (MINIMAX_M4_LOCAL_URL); excluded from free chat spin.
+            RevolverChamber::new(
+                "minimax_m4",
+                "MiniMax-M4 Offline Local",
+                "MiniMax-M4",
+                "http://127.0.0.1:11434/v1/chat/completions",
+                Some("MINIMAX_M4_LOCAL_URL"),
+                5,
+                100,
             ),
         ];
 
@@ -351,17 +362,21 @@ impl Default for AiModelRevolver {
     }
 }
 
-/// Chambers that must never be selected for chat/completions spin (video/image/media/tools).
+/// Chambers excluded from free chat spin (Comfy media/tools + pending TB-class local LLMs).
 pub fn is_media_only_chamber(slot_id: &str) -> bool {
-    matches!(slot_id, "minimax_h3" | "minimax_h3_image" | "comfyui")
+    matches!(
+        slot_id,
+        "minimax_h3" | "minimax_h3_image" | "comfyui" | "minimax_m4"
+    )
 }
 
-/// Modality label for media/tool chambers (chat spin still skips these).
+/// Modality label for media/tool / explicit-offline chambers (chat spin still skips these).
 pub fn media_chamber_modality(slot_id: &str) -> &'static str {
     match slot_id {
         "minimax_h3" => "video",
         "minimax_h3_image" => "image",
         "comfyui" => "tool",
+        "minimax_m4" => "chat_offline_pending",
         _ => "media",
     }
 }
@@ -782,16 +797,19 @@ mod tests {
         let mut revolver = AiModelRevolver::default();
         let now_secs = 100_000;
 
-        // Verify loaded chambers (NIM, HF, MiniMax video/image, ComfyUI tool)
-        assert_eq!(revolver.chambers.len(), 10);
+        // NIM, HF, MiniMax H3/H3-Image/Comfy + M4 offline-pending
+        assert_eq!(revolver.chambers.len(), 11);
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "nvidia_nim"));
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "hf_router"));
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "minimax_h3"));
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "minimax_h3_image"));
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "comfyui"));
+        assert!(revolver.chambers.iter().any(|c| c.slot_id == "minimax_m4"));
         assert!(is_media_only_chamber("minimax_h3"));
         assert!(is_media_only_chamber("comfyui"));
+        assert!(is_media_only_chamber("minimax_m4"));
         assert_eq!(media_chamber_modality("minimax_h3_image"), "image");
+        assert_eq!(media_chamber_modality("minimax_m4"), "chat_offline_pending");
 
         // Turn 1: Fires chamber 0 (groq_llama70b)
         let fire1 = revolver.spin_and_fire(now_secs);

@@ -855,12 +855,14 @@ async fn get_models() -> Json<Value> {
         ("kuroshio-local".to_string(), "kuroshio-rust-local"),
         ("kuroshio-edge".to_string(), "kuroshio-lan-edge"),
         (ollama_model, "ollama-local"),
-        ("MiniMax-H3".to_string(), "minimax-video"),
-        ("minimax_h3".to_string(), "minimax-video"),
-        ("MiniMax-H3-Image".to_string(), "minimax-image"),
-        ("minimax_h3_image".to_string(), "minimax-image"),
+        ("MiniMax-H3".to_string(), "comfyui-offline-video"),
+        ("minimax_h3".to_string(), "comfyui-offline-video"),
+        ("MiniMax-H3-Image".to_string(), "comfyui-offline-image"),
+        ("minimax_h3_image".to_string(), "comfyui-offline-image"),
         ("ComfyUI".to_string(), "comfyui-tool"),
         ("comfyui".to_string(), "comfyui-tool"),
+        ("MiniMax-M4".to_string(), "minimax-m4-offline"),
+        ("minimax_m4".to_string(), "minimax-m4-offline"),
     ]);
 
     let mut seen = std::collections::HashSet::new();
@@ -868,9 +870,10 @@ async fn get_models() -> Json<Value> {
     for (id, owned_by) in models {
         if seen.insert(id.clone()) {
             let modality = match owned_by {
-                "minimax-video" => "video",
-                "minimax-image" => "image",
+                "comfyui-offline-video" => "video",
+                "comfyui-offline-image" => "image",
                 "comfyui-tool" => "tool",
+                "minimax-m4-offline" => "chat_offline_pending",
                 _ => "chat",
             };
             data.push(json!({
@@ -1431,15 +1434,49 @@ async fn invoke_openai_compatible(
     Err((code, body))
 }
 
+async fn resolve_minimax_m4_local_url() -> Option<String> {
+    if let Some(url) = non_empty_env("MINIMAX_M4_LOCAL_URL") {
+        return Some(url.trim_end_matches('/').to_string());
+    }
+    resolve_key("MINIMAX_M4_LOCAL_URL")
+        .await
+        .map(|u| u.trim_end_matches('/').to_string())
+}
+
+fn minimax_m4_chat_completions_url(base: &str) -> String {
+    let b = base.trim_end_matches('/');
+    if b.ends_with("/chat/completions") {
+        b.to_string()
+    } else if b.ends_with("/v1") {
+        format!("{b}/chat/completions")
+    } else {
+        format!("{b}/v1/chat/completions")
+    }
+}
+
 async fn try_invoke_chamber(
     chamber: &RevolverChamber,
     payload: &ChatCompletionRequest,
 ) -> Result<(String, String), (u16, String)> {
+    if chamber.slot_id == "minimax_m4" {
+        // Explicit-only offline chat: local OpenAI-compatible / Ollama / GGUF server.
+        // Hosted api.minimax.io is not the primary path.
+        let Some(base) = resolve_minimax_m4_local_url().await else {
+            return Err((
+                503,
+                "minimax_m4: MiniMax-M4 open weights not on HF/Comfy-Org yet (~1.4 TB at 4-bit when they ship). Set MINIMAX_M4_LOCAL_URL to a local OpenAI-compatible runtime when available. Hosted API is not the primary offline path. Excluded from free chat spin.".to_string(),
+            ));
+        };
+        let endpoint = minimax_m4_chat_completions_url(&base);
+        let model = non_empty_env("MINIMAX_M4_MODEL").unwrap_or_else(|| chamber.model_name.clone());
+        return invoke_openai_compatible(&endpoint, "local", &model, payload, 2048, 0.7, 120)
+            .await;
+    }
     if is_media_only_chamber(&chamber.slot_id) {
         return Err((
             400,
             format!(
-                "Chamber {} ({}) is media-only; use POST /v2/video_generation (dry_run supported). Not a chat LLM.",
+                "Chamber {} ({}) is offline Comfy/media; use /v2/video_generation, /v1/images/generations, or /v1/tools/comfyui (dry_run). Not free-tier chat spin.",
                 chamber.slot_id, chamber.model_name
             ),
         ));
@@ -2334,7 +2371,7 @@ async fn resolve_non_streaming(
         .unwrap_or_else(|| "status".to_string());
 
     let reply_content = format!(
-        "Kuroshio Revolver offline fallback [{}]: no upstream API credentials or local Ollama endpoint answered for prompt \"{}\". Store GEMINI_API_KEY, NVIDIA_API_KEY, HF_TOKEN, GROQ_API_KEY, CLOUDFLARE_API_TOKEN, OPENROUTER_API_KEY, OPENAI_API_KEY, or XAI_API_KEY in the Atlantis Vault (:8081/api/vault/keys) or start Ollama on 127.0.0.1:11434. Video chamber MiniMax-H3 uses MINIMAX_API_KEY via POST /v2/video_generation (not chat).",
+        "Kuroshio Revolver offline fallback [{}]: no upstream API credentials or local Ollama endpoint answered for prompt \"{}\". Store GEMINI_API_KEY, NVIDIA_API_KEY, HF_TOKEN, GROQ_API_KEY, CLOUDFLARE_API_TOKEN, OPENROUTER_API_KEY, OPENAI_API_KEY, or XAI_API_KEY in the Atlantis Vault (:8081/api/vault/keys) or start Ollama on 127.0.0.1:11434. MiniMax-H3 / H3-Image / Comfy / Orbit are offline ComfyUI media (COMFYUI_URL). MiniMax-M4 is explicit-only via MINIMAX_M4_LOCAL_URL (weights not public yet).",
         fallback.model_name,
         prompt_preview.trim()
     );
@@ -2518,6 +2555,13 @@ async fn try_stream_openai_sse(
     emitted_any
 }
 
+fn is_minimax_m4_model(req_model: &str) -> bool {
+    matches!(
+        req_model,
+        "minimax_m4" | "MiniMax-M4" | "minimax4" | "MiniMax-M4 Offline Local"
+    )
+}
+
 async fn post_chat_completion(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
@@ -2533,6 +2577,72 @@ async fn post_chat_completion(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+
+    // Explicit MiniMax-M4 / minimax4 — local offline only; do not fall through to free-spin chat.
+    let req_model_early = payload.model.as_deref().unwrap_or("").trim();
+    if is_minimax_m4_model(req_model_early) {
+        refresh_gateway_chamber_config(&state).await;
+        let chamber = {
+            let rev = state.revolver.lock().await;
+            rev.chambers
+                .iter()
+                .find(|c| c.slot_id == "minimax_m4")
+                .cloned()
+        };
+        let Some(chamber) = chamber else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "error": "minimax_m4 chamber missing from revolver pool",
+                    "chamber_id": "minimax_m4",
+                    "model": "MiniMax-M4"
+                })),
+            )
+                .into_response();
+        };
+        match try_invoke_chamber(&chamber, &payload).await {
+            Ok((text, used_model)) => {
+                record_tier_usage(state.as_ref(), RevolverTier::Local, &used_model, "minimax_m4", false)
+                    .await;
+                return (
+                    StatusCode::OK,
+                    Json(ChatCompletionResponse {
+                        id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+                        object: "chat.completion".to_string(),
+                        model: used_model,
+                        chamber_used: "minimax_m4".to_string(),
+                        tier_used: Some("local".to_string()),
+                        usage: None,
+                        choices: vec![ChatCompletionChoice {
+                            index: 0,
+                            message: ChatMessageResp {
+                                role: "assistant".to_string(),
+                                content: text,
+                            },
+                            finish_reason: "stop".to_string(),
+                        }],
+                    }),
+                )
+                    .into_response();
+            }
+            Err((code, msg)) => {
+                let status = StatusCode::from_u16(code).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+                return (
+                    status,
+                    Json(json!({
+                        "error": msg,
+                        "chamber_id": "minimax_m4",
+                        "model": "MiniMax-M4",
+                        "aliases": ["minimax4", "minimax_m4", "MiniMax-M4"],
+                        "key_required": "MINIMAX_M4_LOCAL_URL",
+                        "hosted_api_primary": false,
+                        "weights_status": "not_public_yet"
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
 
     if payload.stream == Some(true) {
         let (tx, rx) = mpsc::channel::<String>(64);
@@ -2641,12 +2751,11 @@ async fn get_media_chambers(State(state): State<Arc<GatewayState>>) -> Json<Valu
         .map(|c| {
             let mut probe = c.clone();
             let available = probe.is_available(now);
-            let endpoint = if c.slot_id == "comfyui" {
-                comfy_url
+            let endpoint = match c.slot_id.as_str() {
+                "comfyui" | "minimax_h3" | "minimax_h3_image" => comfy_url
                     .clone()
-                    .unwrap_or_else(|| c.endpoint_url.clone())
-            } else {
-                c.endpoint_url.clone()
+                    .unwrap_or_else(|| c.endpoint_url.clone()),
+                _ => c.endpoint_url.clone(),
             };
             let gate = c.api_key_env_var.clone().unwrap_or_default();
             json!({
@@ -2674,7 +2783,7 @@ async fn post_video_generation(
     Json(req): Json<VideoGenerationRequest>,
 ) -> Response {
     refresh_gateway_chamber_config(&state).await;
-    let dry_run = req.dry_run.unwrap_or(false);
+    let dry_run = req.dry_run.unwrap_or(true);
     let (chamber_snap, status) = {
         let rev = state.revolver.lock().await;
         match minimax_h3_chamber(&rev) {
@@ -2693,101 +2802,47 @@ async fn post_video_generation(
         }
     };
 
-    let key_present = resolve_key("MINIMAX_API_KEY").await.is_some();
-    if dry_run {
-        return (
-            StatusCode::OK,
-            Json(json!({
-                "object": "video_generation_dry_run",
-                "chamber_id": chamber_snap.slot_id,
-                "model": chamber_snap.model_name,
-                "endpoint": chamber_snap.endpoint_url,
-                "modality": "video",
-                "key_present": key_present,
-                "status": format!("{:?}", status),
-                "available": key_present && status != ChamberStatus::Unconfigured,
-                "key_required": "MINIMAX_API_KEY",
-                "upstream_called": false,
-                "not_a_downloadable_gguf": true,
-                "orbit_lora_applies_here": false,
-                "note": "MINIMAX_API_KEY is a hosted API Bearer secret for api.minimax.io — not a chat GGUF / chat_selection model id. Orbit LoRA is Comfy-side only (see /v1/tools/comfyui)."
-            })),
-        )
-            .into_response();
-    }
-
-    if !key_present || status == ChamberStatus::Unconfigured {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "error": "MiniMax-H3 chamber unavailable: MINIMAX_API_KEY missing from env/vault",
-                "chamber_id": "minimax_h3",
-                "model": "MiniMax-H3",
-                "status": format!("{:?}", status),
-                "key_required": "MINIMAX_API_KEY",
-                "vault_hint": "POST http://127.0.0.1:8081/api/vault/keys with provider=minimax key_name=MINIMAX_API_KEY",
-                "not_a_downloadable_gguf": true,
-                "dry_run": false
-            })),
-        )
-            .into_response();
-    }
-
-    let model = req
-        .model
-        .filter(|m| !m.trim().is_empty())
-        .unwrap_or_else(|| chamber_snap.model_name.clone());
-    let content = req.content.unwrap_or_else(|| {
-        json!([{ "type": "text", "text": "A calm ocean wave under soft daylight." }])
-    });
-    let body = json!({
-        "model": model,
-        "content": content,
-        "resolution": req.resolution.unwrap_or_else(|| "480P".to_string()),
-        "duration": req.duration.unwrap_or(5),
-        "ratio": req.ratio.unwrap_or_else(|| "16:9".to_string()),
-        "generate_audio": req.generate_audio.unwrap_or(false),
-    });
-
-    let Some(api_key) = resolve_key("MINIMAX_API_KEY").await else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "error": "MINIMAX_API_KEY disappeared during request",
-                "key_required": "MINIMAX_API_KEY"
-            })),
-        )
-            .into_response();
-    };
-
-    let headers = [("Authorization", format!("Bearer {}", api_key))];
-    match post_via_curl_timeout(&chamber_snap.endpoint_url, &headers, &body.to_string(), 30).await
-    {
-        Ok((code, resp_body)) => {
-            let parsed: Value =
-                serde_json::from_str(&resp_body).unwrap_or_else(|_| json!({ "raw": resp_body }));
-            let http_status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
-            (
-                http_status,
-                Json(json!({
-                    "chamber_id": chamber_snap.slot_id,
-                    "model": model,
-                    "upstream_status": code,
-                    "result": parsed
-                })),
-            )
-                .into_response()
+    let base = resolve_comfyui_base_url()
+        .await
+        .unwrap_or_else(|| chamber_snap.endpoint_url.clone());
+    let url_present = resolve_comfyui_base_url().await.is_some();
+    let mut reachable = false;
+    if url_present {
+        let probe = format!("{}/system_stats", base.trim_end_matches('/'));
+        if let Ok((code, _)) = get_via_curl_timeout(&probe, &[], 3).await {
+            reachable = code == 200;
         }
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({
-                "error": e,
-                "chamber_id": chamber_snap.slot_id,
-                "model": model
-            })),
-        )
-            .into_response(),
     }
+
+    // Primary path is offline Comfy open weights — not hosted api.minimax.io.
+    (
+        StatusCode::OK,
+        Json(json!({
+            "object": "video_generation_offline_comfy",
+            "chamber_id": chamber_snap.slot_id,
+            "model": "MiniMax-H3",
+            "modality": "video",
+            "runtime": "comfyui_offline",
+            "comfyui_url": base,
+            "url_present": url_present,
+            "comfy_reachable": reachable,
+            "status": format!("{:?}", status),
+            "available": url_present && status != ChamberStatus::Unconfigured && reachable,
+            "key_required": "COMFYUI_URL",
+            "weights": {
+                "hf_repo": "Comfy-Org/MiniMax-H3",
+                "recommended": "models/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors (~21 GiB)",
+                "bf16_approx": "~66 GiB — needs Triton OK + free space",
+                "orbit_lora": "models/loras/minimax_h3_flf2v_lora_v1.safetensors (pablodawson/MiniMax-H3-360-Orbit-LoRA)"
+            },
+            "dry_run": dry_run,
+            "upstream_prompt_submitted": false,
+            "hosted_api_demoted": true,
+            "catalog": "carousel_rust_office/data/minimax_comfy_assets.json",
+            "note": "Offline MiniMax-H3 via local ComfyUI. Set COMFYUI_URL; install Comfy ≥0.30 (0.47.1 recommended) on GPU workstation; Pis only point at that URL."
+        })),
+    )
+        .into_response()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2805,7 +2860,7 @@ async fn post_image_generation(
     Json(req): Json<ImageGenerationRequest>,
 ) -> Response {
     refresh_gateway_chamber_config(&state).await;
-    let dry_run = req.dry_run.unwrap_or(false);
+    let dry_run = req.dry_run.unwrap_or(true);
     let (chamber_snap, status) = {
         let rev = state.revolver.lock().await;
         match rev.chambers.iter().find(|c| c.slot_id == "minimax_h3_image") {
@@ -2824,83 +2879,35 @@ async fn post_image_generation(
         }
     };
 
-    let key_present = resolve_key("MINIMAX_API_KEY").await.is_some();
-    if dry_run {
-        return (
-            StatusCode::OK,
-            Json(json!({
-                "object": "image_generation_dry_run",
-                "chamber_id": chamber_snap.slot_id,
-                "model": chamber_snap.model_name,
-                "endpoint": chamber_snap.endpoint_url,
-                "modality": "image",
-                "key_present": key_present,
-                "status": format!("{:?}", status),
-                "available": key_present && status != ChamberStatus::Unconfigured,
-                "key_required": "MINIMAX_API_KEY",
-                "upstream_called": false,
-                "note": "Routing proof only; no MiniMax paid image was started."
-            })),
-        )
-            .into_response();
-    }
-
-    if !key_present || status == ChamberStatus::Unconfigured {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "error": "MiniMax-H3-Image unavailable: MINIMAX_API_KEY missing from env/vault",
-                "chamber_id": "minimax_h3_image",
-                "key_required": "MINIMAX_API_KEY"
-            })),
-        )
-            .into_response();
-    }
-
-    let model = req
-        .model
-        .filter(|m| !m.trim().is_empty())
-        .unwrap_or_else(|| chamber_snap.model_name.clone());
-    let prompt = req
-        .prompt
-        .filter(|p| !p.trim().is_empty())
-        .unwrap_or_else(|| "A soft daylight still life".to_string());
-    let body = json!({
-        "model": model,
-        "prompt": prompt,
-        "n": 1,
-        "response_format": "url"
-    });
-    let Some(api_key) = resolve_key("MINIMAX_API_KEY").await else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "MINIMAX_API_KEY disappeared", "key_required": "MINIMAX_API_KEY" })),
-        )
-            .into_response();
-    };
-    let headers = [("Authorization", format!("Bearer {}", api_key))];
-    match post_via_curl_timeout(&chamber_snap.endpoint_url, &headers, &body.to_string(), 30).await {
-        Ok((code, resp_body)) => {
-            let parsed: Value =
-                serde_json::from_str(&resp_body).unwrap_or_else(|_| json!({ "raw": resp_body }));
-            let http_status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
-            (
-                http_status,
-                Json(json!({
-                    "chamber_id": chamber_snap.slot_id,
-                    "model": model,
-                    "upstream_status": code,
-                    "result": parsed
-                })),
-            )
-                .into_response()
-        }
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": e, "chamber_id": chamber_snap.slot_id })),
-        )
-            .into_response(),
-    }
+    let base = resolve_comfyui_base_url()
+        .await
+        .unwrap_or_else(|| chamber_snap.endpoint_url.clone());
+    let url_present = resolve_comfyui_base_url().await.is_some();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "object": "image_generation_offline_comfy",
+            "chamber_id": chamber_snap.slot_id,
+            "model": "MiniMax-H3-Image",
+            "modality": "image",
+            "runtime": "comfyui_offline",
+            "comfyui_url": base,
+            "url_present": url_present,
+            "status": format!("{:?}", status),
+            "available": url_present && status != ChamberStatus::Unconfigured,
+            "key_required": "COMFYUI_URL",
+            "weights": {
+                "hf_repo": "MiniMaxAI/MiniMax-H3-Image",
+                "comfy_path_hint": "per Comfy H3-Image template under models/"
+            },
+            "dry_run": dry_run,
+            "upstream_prompt_submitted": false,
+            "hosted_api_demoted": true,
+            "catalog": "carousel_rust_office/data/minimax_comfy_assets.json",
+            "note": "Offline MiniMax-H3-Image via local ComfyUI open weights — not hosted api.minimax.io."
+        })),
+    )
+        .into_response()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3035,9 +3042,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             hf.model_name = model;
         }
     }
-    if let Some(comfy) = revolver.chambers.iter_mut().find(|c| c.slot_id == "comfyui") {
-        if let Some(url) = non_empty_env("COMFYUI_URL") {
-            comfy.endpoint_url = url.trim_end_matches('/').to_string();
+    if let Some(url) = non_empty_env("COMFYUI_URL") {
+        let base = url.trim_end_matches('/').to_string();
+        for slot in ["comfyui", "minimax_h3", "minimax_h3_image"] {
+            if let Some(c) = revolver.chambers.iter_mut().find(|c| c.slot_id == slot) {
+                c.endpoint_url = base.clone();
+            }
+        }
+    }
+    if let Some(m4) = revolver.chambers.iter_mut().find(|c| c.slot_id == "minimax_m4") {
+        if let Some(url) = non_empty_env("MINIMAX_M4_LOCAL_URL") {
+            m4.endpoint_url = url.trim_end_matches('/').to_string();
         }
     }
     refresh_revolver_config(&mut revolver).await;
