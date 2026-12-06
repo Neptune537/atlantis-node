@@ -12,8 +12,8 @@
 //!   and MiniMax-H3 video routes (`/v2/video_generation`, `/v1/media/chambers`)
 
 use ai_gate::{
-    is_media_only_chamber, AiModelRevolver, ChamberStatus, ChamberWeightProfile, RevolverChamber,
-    RevolverFireResult,
+    is_media_only_chamber, media_chamber_modality, AiModelRevolver, ChamberStatus,
+    ChamberWeightProfile, RevolverChamber, RevolverFireResult,
 };
 use axum::{
     extract::{DefaultBodyLimit, State},
@@ -857,16 +857,21 @@ async fn get_models() -> Json<Value> {
         (ollama_model, "ollama-local"),
         ("MiniMax-H3".to_string(), "minimax-video"),
         ("minimax_h3".to_string(), "minimax-video"),
+        ("MiniMax-H3-Image".to_string(), "minimax-image"),
+        ("minimax_h3_image".to_string(), "minimax-image"),
+        ("ComfyUI".to_string(), "comfyui-tool"),
+        ("comfyui".to_string(), "comfyui-tool"),
     ]);
 
     let mut seen = std::collections::HashSet::new();
     let mut data = Vec::new();
     for (id, owned_by) in models {
         if seen.insert(id.clone()) {
-            let modality = if owned_by == "minimax-video" {
-                "video"
-            } else {
-                "chat"
+            let modality = match owned_by {
+                "minimax-video" => "video",
+                "minimax-image" => "image",
+                "comfyui-tool" => "tool",
+                _ => "chat",
             };
             data.push(json!({
                 "id": id,
@@ -957,6 +962,47 @@ async fn get_local_nodes(State(state): State<Arc<GatewayState>>) -> Json<Value> 
         "sampled_at": now,
         "nodes": nodes
     }))
+}
+
+async fn get_via_curl_timeout(
+    url: &str,
+    headers: &[(&str, String)],
+    timeout_secs: u64,
+) -> Result<(u16, String), String> {
+    let mut cmd = Command::new("curl");
+    cmd.arg("-4")
+        .arg("-sS")
+        .arg("--max-time")
+        .arg(timeout_secs.to_string())
+        .arg("-X")
+        .arg("GET")
+        .arg("-w")
+        .arg("\n%{http_code}");
+
+    for (k, v) in headers {
+        cmd.arg("-H").arg(format!("{}: {}", k, v));
+    }
+
+    cmd.arg(url)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| format!("Failed to spawn curl: {}", e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("curl exited {}: {}", output.status, stderr.trim()));
+    }
+
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let mut parts = raw.rsplitn(2, '\n');
+    let code_str = parts.next().unwrap_or("0").trim();
+    let body = parts.next().unwrap_or("").to_string();
+    let status_code = code_str.parse::<u16>().unwrap_or(0);
+    Ok((status_code, body))
 }
 
 async fn post_via_curl(
@@ -2574,9 +2620,19 @@ fn minimax_h3_chamber<'a>(rev: &'a AiModelRevolver) -> Option<&'a RevolverChambe
     rev.chambers.iter().find(|c| c.slot_id == "minimax_h3")
 }
 
+async fn resolve_comfyui_base_url() -> Option<String> {
+    if let Some(url) = non_empty_env("COMFYUI_URL") {
+        return Some(url.trim_end_matches('/').to_string());
+    }
+    resolve_key("COMFYUI_URL")
+        .await
+        .map(|u| u.trim_end_matches('/').to_string())
+}
+
 async fn get_media_chambers(State(state): State<Arc<GatewayState>>) -> Json<Value> {
     refresh_gateway_chamber_config(&state).await;
     let now = now_epoch_secs();
+    let comfy_url = resolve_comfyui_base_url().await;
     let rev = state.revolver.lock().await;
     let chambers: Vec<Value> = rev
         .chambers
@@ -2585,16 +2641,24 @@ async fn get_media_chambers(State(state): State<Arc<GatewayState>>) -> Json<Valu
         .map(|c| {
             let mut probe = c.clone();
             let available = probe.is_available(now);
+            let endpoint = if c.slot_id == "comfyui" {
+                comfy_url
+                    .clone()
+                    .unwrap_or_else(|| c.endpoint_url.clone())
+            } else {
+                c.endpoint_url.clone()
+            };
+            let gate = c.api_key_env_var.clone().unwrap_or_default();
             json!({
                 "id": c.slot_id,
                 "model": c.model_name,
                 "provider": c.provider_name,
-                "endpoint": c.endpoint_url,
-                "modality": "video",
+                "endpoint": endpoint,
+                "modality": media_chamber_modality(&c.slot_id),
                 "api_key_env": c.api_key_env_var,
                 "status": format!("{:?}", c.status),
                 "available": available,
-                "key_required": "MINIMAX_API_KEY",
+                "key_required": if gate.is_empty() { Value::Null } else { json!(gate) },
             })
         })
         .collect();
@@ -2723,6 +2787,200 @@ async fn post_video_generation(
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageGenerationRequest {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub dry_run: Option<bool>,
+}
+
+async fn post_image_generation(
+    State(state): State<Arc<GatewayState>>,
+    Json(req): Json<ImageGenerationRequest>,
+) -> Response {
+    refresh_gateway_chamber_config(&state).await;
+    let dry_run = req.dry_run.unwrap_or(false);
+    let (chamber_snap, status) = {
+        let rev = state.revolver.lock().await;
+        match rev.chambers.iter().find(|c| c.slot_id == "minimax_h3_image") {
+            Some(c) => (c.clone(), c.status),
+            None => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({
+                        "error": "minimax_h3_image chamber missing",
+                        "chamber_id": "minimax_h3_image",
+                        "model": "MiniMax-H3-Image"
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    let key_present = resolve_key("MINIMAX_API_KEY").await.is_some();
+    if dry_run {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "object": "image_generation_dry_run",
+                "chamber_id": chamber_snap.slot_id,
+                "model": chamber_snap.model_name,
+                "endpoint": chamber_snap.endpoint_url,
+                "modality": "image",
+                "key_present": key_present,
+                "status": format!("{:?}", status),
+                "available": key_present && status != ChamberStatus::Unconfigured,
+                "key_required": "MINIMAX_API_KEY",
+                "upstream_called": false,
+                "note": "Routing proof only; no MiniMax paid image was started."
+            })),
+        )
+            .into_response();
+    }
+
+    if !key_present || status == ChamberStatus::Unconfigured {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": "MiniMax-H3-Image unavailable: MINIMAX_API_KEY missing from env/vault",
+                "chamber_id": "minimax_h3_image",
+                "key_required": "MINIMAX_API_KEY"
+            })),
+        )
+            .into_response();
+    }
+
+    let model = req
+        .model
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| chamber_snap.model_name.clone());
+    let prompt = req
+        .prompt
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or_else(|| "A soft daylight still life".to_string());
+    let body = json!({
+        "model": model,
+        "prompt": prompt,
+        "n": 1,
+        "response_format": "url"
+    });
+    let Some(api_key) = resolve_key("MINIMAX_API_KEY").await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "MINIMAX_API_KEY disappeared", "key_required": "MINIMAX_API_KEY" })),
+        )
+            .into_response();
+    };
+    let headers = [("Authorization", format!("Bearer {}", api_key))];
+    match post_via_curl_timeout(&chamber_snap.endpoint_url, &headers, &body.to_string(), 30).await {
+        Ok((code, resp_body)) => {
+            let parsed: Value =
+                serde_json::from_str(&resp_body).unwrap_or_else(|_| json!({ "raw": resp_body }));
+            let http_status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
+            (
+                http_status,
+                Json(json!({
+                    "chamber_id": chamber_snap.slot_id,
+                    "model": model,
+                    "upstream_status": code,
+                    "result": parsed
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": e, "chamber_id": chamber_snap.slot_id })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComfyUiDryRunRequest {
+    #[serde(default)]
+    pub dry_run: Option<bool>,
+}
+
+async fn post_comfyui_tool(
+    State(state): State<Arc<GatewayState>>,
+    Json(req): Json<ComfyUiDryRunRequest>,
+) -> Response {
+    refresh_gateway_chamber_config(&state).await;
+    let dry_run = req.dry_run.unwrap_or(true);
+    let (chamber_snap, status) = {
+        let rev = state.revolver.lock().await;
+        match rev.chambers.iter().find(|c| c.slot_id == "comfyui") {
+            Some(c) => (c.clone(), c.status),
+            None => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({
+                        "error": "comfyui chamber missing",
+                        "chamber_id": "comfyui"
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    let base = resolve_comfyui_base_url()
+        .await
+        .unwrap_or_else(|| chamber_snap.endpoint_url.clone());
+    let url_present = resolve_comfyui_base_url().await.is_some();
+
+    if dry_run || status == ChamberStatus::Unconfigured || !url_present {
+        let mut reachable = false;
+        let mut probe_status: Option<u16> = None;
+        let mut probe_error: Option<String> = None;
+        if url_present {
+            let probe_url = format!("{}/system_stats", base.trim_end_matches('/'));
+            match get_via_curl_timeout(&probe_url, &[], 3).await {
+                Ok((code, _)) => {
+                    probe_status = Some(code);
+                    reachable = code == 200;
+                }
+                Err(e) => probe_error = Some(e),
+            }
+        }
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "object": "comfyui_tool_dry_run",
+                "chamber_id": "comfyui",
+                "model": "ComfyUI",
+                "modality": "tool",
+                "endpoint": base,
+                "url_present": url_present,
+                "status": format!("{:?}", status),
+                "reachable": reachable,
+                "probe_status": probe_status,
+                "probe_error": probe_error,
+                "key_required": "COMFYUI_URL",
+                "upstream_prompt_submitted": false,
+                "note": "Set COMFYUI_URL in env or Atlantis vault (e.g. http://10.0.0.237:8188). Do not install heavy Comfy stacks on Pi RAM; point at workstation/GPU Comfy when available."
+            })),
+        )
+            .into_response();
+    }
+
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({
+            "error": "Full ComfyUI /prompt submit not enabled in this lean pool wiring; use dry_run or call ComfyUI directly",
+            "chamber_id": "comfyui",
+            "endpoint": base,
+            "hint": "POST /v1/tools/comfyui with {\"dry_run\":true} for health/routing proof"
+        })),
+    )
+        .into_response()
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
@@ -2763,6 +3021,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             hf.model_name = model;
         }
     }
+    if let Some(comfy) = revolver.chambers.iter_mut().find(|c| c.slot_id == "comfyui") {
+        if let Some(url) = non_empty_env("COMFYUI_URL") {
+            comfy.endpoint_url = url.trim_end_matches('/').to_string();
+        }
+    }
     refresh_revolver_config(&mut revolver).await;
 
     let state = Arc::new(GatewayState {
@@ -2782,6 +3045,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/v1/local/nodes", get(get_local_nodes))
         .route("/v1/media/chambers", get(get_media_chambers))
         .route("/v2/video_generation", post(post_video_generation))
+        .route("/v1/images/generations", post(post_image_generation))
+        .route("/v1/tools/comfyui", post(post_comfyui_tool))
         .route("/v1/chat/completions", post(post_chat_completion))
         .route("/chat/completions", post(post_chat_completion))
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))

@@ -312,6 +312,25 @@ impl Default for AiModelRevolver {
                 10,
                 200,
             ),
+            RevolverChamber::new(
+                "minimax_h3_image",
+                "MiniMax Image (H3)",
+                "MiniMax-H3-Image",
+                "https://api.minimax.io/v1/images/generations",
+                Some("MINIMAX_API_KEY"),
+                10,
+                200,
+            ),
+            // ComfyUI is a local/remote GPU tool (not chat). Gated by COMFYUI_URL in env/vault.
+            RevolverChamber::new(
+                "comfyui",
+                "ComfyUI GPU Tool",
+                "ComfyUI",
+                "http://127.0.0.1:8188",
+                Some("COMFYUI_URL"),
+                30,
+                5000,
+            ),
         ];
 
         let gemini_fallback = RevolverChamber::new(
@@ -332,9 +351,19 @@ impl Default for AiModelRevolver {
     }
 }
 
-/// Chambers that must never be selected for chat/completions spin (video/image/media APIs).
+/// Chambers that must never be selected for chat/completions spin (video/image/media/tools).
 pub fn is_media_only_chamber(slot_id: &str) -> bool {
-    matches!(slot_id, "minimax_h3" | "minimax_h3_image")
+    matches!(slot_id, "minimax_h3" | "minimax_h3_image" | "comfyui")
+}
+
+/// Modality label for media/tool chambers (chat spin still skips these).
+pub fn media_chamber_modality(slot_id: &str) -> &'static str {
+    match slot_id {
+        "minimax_h3" => "video",
+        "minimax_h3_image" => "image",
+        "comfyui" => "tool",
+        _ => "media",
+    }
 }
 
 impl AiModelRevolver {
@@ -753,12 +782,16 @@ mod tests {
         let mut revolver = AiModelRevolver::default();
         let now_secs = 100_000;
 
-        // Verify loaded chambers (including NVIDIA NIM, HF Router, MiniMax-H3 video)
-        assert_eq!(revolver.chambers.len(), 8);
+        // Verify loaded chambers (NIM, HF, MiniMax video/image, ComfyUI tool)
+        assert_eq!(revolver.chambers.len(), 10);
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "nvidia_nim"));
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "hf_router"));
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "minimax_h3"));
+        assert!(revolver.chambers.iter().any(|c| c.slot_id == "minimax_h3_image"));
+        assert!(revolver.chambers.iter().any(|c| c.slot_id == "comfyui"));
         assert!(is_media_only_chamber("minimax_h3"));
+        assert!(is_media_only_chamber("comfyui"));
+        assert_eq!(media_chamber_modality("minimax_h3_image"), "image");
 
         // Turn 1: Fires chamber 0 (groq_llama70b)
         let fire1 = revolver.spin_and_fire(now_secs);
