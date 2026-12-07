@@ -24,7 +24,9 @@ pub use openrouter_routing::*;
 
 #[derive(Debug, Error)]
 pub enum AiGateError {
-    #[error("Price tampering or prompt injection blocked for SKU {0}: proposed {1}, catalog price {2}")]
+    #[error(
+        "Price tampering or prompt injection blocked for SKU {0}: proposed {1}, catalog price {2}"
+    )]
     PriceMismatchBlocked(String, f64, f64),
     #[error("SKU {0} does not exist in official store catalog")]
     UnknownSku(String),
@@ -134,7 +136,10 @@ impl RevolverChamber {
 
     /// Checks if this chamber is available to fire at the given epoch timestamp.
     pub fn is_available(&mut self, now_secs: u64) -> bool {
-        if matches!(self.status, ChamberStatus::Disabled | ChamberStatus::Unconfigured) {
+        if matches!(
+            self.status,
+            ChamberStatus::Disabled | ChamberStatus::Unconfigured
+        ) {
             return false;
         }
 
@@ -151,7 +156,9 @@ impl RevolverChamber {
         if now_secs.saturating_sub(self.minute_window_start) >= 60 {
             self.minute_window_start = now_secs;
             self.current_minute_requests = 0;
-            if self.status == ChamberStatus::QuotaExhausted && self.current_day_requests < self.rate_limit_rpd {
+            if self.status == ChamberStatus::QuotaExhausted
+                && self.current_day_requests < self.rate_limit_rpd
+            {
                 self.status = ChamberStatus::Ready;
             }
         }
@@ -406,6 +413,70 @@ impl Default for AiModelRevolver {
                 10,
                 1000,
             ),
+            // On-demand chat GGUF — vault-gated; never resident on :1235 Instruct.
+            RevolverChamber::new(
+                "qwen25_coder",
+                "Qwen2.5-Coder-1.5B GGUF On-Demand",
+                "Qwen2.5-Coder-1.5B-Instruct",
+                "http://127.0.0.1:1236/v1/chat/completions",
+                Some("QWEN25_CODER_PATH"),
+                10,
+                500,
+            ),
+            RevolverChamber::new(
+                "kokoro",
+                "Kokoro-82M TTS GGUF Offline",
+                "Kokoro-82M-TTS",
+                "file://model-vault/Kokoro-82M-TTS-GGUF",
+                Some("KOKORO_TTS_PATH"),
+                20,
+                2000,
+            ),
+            RevolverChamber::new(
+                "edgerock_4b",
+                "EdgeRock-4B GGUF On-Demand",
+                "EdgeRock-4B",
+                "file://model-vault/EdgeRock-4B-GGUF",
+                Some("EDGEROCK_4B_PATH"),
+                5,
+                100,
+            ),
+            RevolverChamber::new(
+                "minicpm_v26",
+                "MiniCPM-V-2.6 GGUF On-Demand",
+                "MiniCPM-V-2.6",
+                "file://model-vault/MiniCPM-V-2.6-GGUF",
+                Some("MINICPM_V26_PATH"),
+                5,
+                100,
+            ),
+            RevolverChamber::new(
+                "qwen25_vl_3b",
+                "Qwen2.5-VL-3B GGUF On-Demand",
+                "Qwen2.5-VL-3B-Instruct",
+                "file://model-vault/Qwen2.5-VL-3B-Instruct-GGUF",
+                Some("QWEN25_VL_3B_PATH"),
+                5,
+                100,
+            ),
+            RevolverChamber::new(
+                "haru_4b_speech",
+                "Haru-4B-Speech GGUF On-Demand",
+                "Haru-4B-Speech",
+                "file://model-vault/Haru-4B-Speech-GGUF",
+                Some("HARU_4B_SPEECH_PATH"),
+                5,
+                100,
+            ),
+            RevolverChamber::new(
+                "lfm3_omni_2b",
+                "LFM3-Omni-2B GGUF On-Demand",
+                "LFM3-Omni-2B",
+                "file://model-vault/LFM3-Omni-2B-GGUF",
+                Some("LFM3_OMNI_2B_PATH"),
+                5,
+                100,
+            ),
         ];
 
         let gemini_fallback = RevolverChamber::new(
@@ -441,6 +512,13 @@ pub fn is_media_only_chamber(slot_id: &str) -> bool {
             | "molmo3_4b"
             | "visionpsy2"
             | "velvetvoice"
+            | "qwen25_coder"
+            | "kokoro"
+            | "edgerock_4b"
+            | "minicpm_v26"
+            | "qwen25_vl_3b"
+            | "haru_4b_speech"
+            | "lfm3_omni_2b"
     )
 }
 
@@ -458,6 +536,11 @@ pub fn media_chamber_modality(slot_id: &str) -> &'static str {
         "molmo3_4b" => "vlm_grounding",
         "visionpsy2" => "vlm_edge_gguf",
         "velvetvoice" => "tts",
+        "qwen25_coder" => "chat_ondemand_gguf",
+        "kokoro" => "tts",
+        "edgerock_4b" | "minicpm_v26" | "qwen25_vl_3b" => "vlm_edge_gguf",
+        "haru_4b_speech" => "speech_gguf",
+        "lfm3_omni_2b" => "omni_gguf",
         _ => "media",
     }
 }
@@ -469,7 +552,11 @@ impl AiModelRevolver {
 
     /// Adds or replaces a free model chamber in the revolver cylinder.
     pub fn load_chamber(&mut self, chamber: RevolverChamber) {
-        if let Some(pos) = self.chambers.iter().position(|c| c.slot_id == chamber.slot_id) {
+        if let Some(pos) = self
+            .chambers
+            .iter()
+            .position(|c| c.slot_id == chamber.slot_id)
+        {
             self.chambers[pos] = chamber;
         } else {
             self.chambers.push(chamber);
@@ -487,7 +574,8 @@ impl AiModelRevolver {
                 is_gemini_fallback: true,
                 chamber_index: 0,
                 total_chambers: 0,
-                message: "No revolver chambers loaded; defaulting directly to Gemini Free Tier".to_string(),
+                message: "No revolver chambers loaded; defaulting directly to Gemini Free Tier"
+                    .to_string(),
             };
         }
 
@@ -507,7 +595,10 @@ impl AiModelRevolver {
                     is_gemini_fallback: false,
                     chamber_index: idx,
                     total_chambers: total,
-                    message: format!("Fired revolver chamber [{}] turn: {}", idx, self.chambers[idx].model_name),
+                    message: format!(
+                        "Fired revolver chamber [{}] turn: {}",
+                        idx, self.chambers[idx].model_name
+                    ),
                 };
             }
         }
@@ -605,7 +696,8 @@ impl AiModelRevolver {
             c.trip_rate_limit(now_secs, cooldown_secs);
             true
         } else if self.gemini_fallback.slot_id == slot_id {
-            self.gemini_fallback.trip_rate_limit(now_secs, cooldown_secs);
+            self.gemini_fallback
+                .trip_rate_limit(now_secs, cooldown_secs);
             true
         } else {
             false
@@ -645,11 +737,20 @@ impl AiModelRevolver {
     }
 
     /// Returns a diagnostic snapshot of all revolver chambers.
-    pub fn status_summary(&mut self, now_secs: u64) -> Vec<(String, ChamberStatus, u32, u32, bool)> {
+    pub fn status_summary(
+        &mut self,
+        now_secs: u64,
+    ) -> Vec<(String, ChamberStatus, u32, u32, bool)> {
         let mut list = Vec::new();
         for c in &mut self.chambers {
             let avail = c.is_available(now_secs);
-            list.push((c.slot_id.clone(), c.status, c.current_minute_requests, c.current_day_requests, avail));
+            list.push((
+                c.slot_id.clone(),
+                c.status,
+                c.current_minute_requests,
+                c.current_day_requests,
+                avail,
+            ));
         }
         let gemini_avail = self.gemini_fallback.is_available(now_secs);
         list.push((
@@ -727,7 +828,8 @@ impl LocalAiGate {
     pub fn route_counter_query(&self, requires_custom_negotiation: bool) -> AiRouteDecision {
         if requires_custom_negotiation {
             return AiRouteDecision::EscalatedToOwnerWebRtc {
-                reason: "Customer requested custom price or bespoke service negotiation".to_string(),
+                reason: "Customer requested custom price or bespoke service negotiation"
+                    .to_string(),
             };
         }
 
@@ -878,27 +980,59 @@ mod tests {
         let mut revolver = AiModelRevolver::default();
         let now_secs = 100_000;
 
-        // NIM, HF, MiniMax H3/H3-Image/Comfy/M4 + vault tools (Unlimited-SVG/BEN3/…)
-        assert_eq!(revolver.chambers.len(), 18);
+        // NIM, HF, MiniMax + vault tools + coder/kokoro + vision/speech on-demand
+        assert_eq!(revolver.chambers.len(), 25);
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "nvidia_nim"));
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "hf_router"));
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "minimax_h3"));
-        assert!(revolver.chambers.iter().any(|c| c.slot_id == "minimax_h3_image"));
+        assert!(revolver
+            .chambers
+            .iter()
+            .any(|c| c.slot_id == "minimax_h3_image"));
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "comfyui"));
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "minimax_m4"));
-        assert!(revolver.chambers.iter().any(|c| c.slot_id == "unlimited_svg"));
+        assert!(revolver
+            .chambers
+            .iter()
+            .any(|c| c.slot_id == "unlimited_svg"));
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "ben3"));
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "visionpsy2"));
         assert!(revolver.chambers.iter().any(|c| c.slot_id == "velvetvoice"));
+        assert!(revolver
+            .chambers
+            .iter()
+            .any(|c| c.slot_id == "qwen25_coder"));
+        assert!(revolver.chambers.iter().any(|c| c.slot_id == "kokoro"));
+        assert!(revolver.chambers.iter().any(|c| c.slot_id == "edgerock_4b"));
+        assert!(revolver.chambers.iter().any(|c| c.slot_id == "minicpm_v26"));
+        assert!(revolver
+            .chambers
+            .iter()
+            .any(|c| c.slot_id == "qwen25_vl_3b"));
+        assert!(revolver
+            .chambers
+            .iter()
+            .any(|c| c.slot_id == "haru_4b_speech"));
+        assert!(revolver
+            .chambers
+            .iter()
+            .any(|c| c.slot_id == "lfm3_omni_2b"));
         assert!(is_media_only_chamber("minimax_h3"));
         assert!(is_media_only_chamber("comfyui"));
         assert!(is_media_only_chamber("minimax_m4"));
         assert!(is_media_only_chamber("ben3"));
         assert!(is_media_only_chamber("velvetvoice"));
+        assert!(is_media_only_chamber("qwen25_coder"));
+        assert!(is_media_only_chamber("kokoro"));
+        assert!(is_media_only_chamber("edgerock_4b"));
         assert_eq!(media_chamber_modality("minimax_h3_image"), "image");
         assert_eq!(media_chamber_modality("minimax_m4"), "chat_offline_pending");
         assert_eq!(media_chamber_modality("unlimited_svg"), "image_to_svg");
         assert_eq!(media_chamber_modality("velvetvoice"), "tts");
+        assert_eq!(media_chamber_modality("qwen25_coder"), "chat_ondemand_gguf");
+        assert_eq!(media_chamber_modality("kokoro"), "tts");
+        assert_eq!(media_chamber_modality("haru_4b_speech"), "speech_gguf");
+        assert_eq!(media_chamber_modality("lfm3_omni_2b"), "omni_gguf");
 
         // Turn 1: Fires chamber 0 (groq_llama70b)
         let fire1 = revolver.spin_and_fire(now_secs);
@@ -925,7 +1059,9 @@ mod tests {
         assert!(fire_fallback.is_gemini_fallback);
         assert_eq!(fire_fallback.chamber.slot_id, "gemini_free_tier");
         assert_eq!(fire_fallback.chamber.model_name, "gemini-4-hydrogen");
-        assert!(fire_fallback.message.contains("defaulted to Google Gemini Free Tier"));
+        assert!(fire_fallback
+            .message
+            .contains("defaulted to Google Gemini Free Tier"));
     }
 
     #[test]
@@ -1005,11 +1141,17 @@ mod tests {
         }
 
         let summary = revolver.status_summary(now_secs);
-        let groq = summary.iter().find(|(id, ..)| id == "groq_llama70b").unwrap();
+        let groq = summary
+            .iter()
+            .find(|(id, ..)| id == "groq_llama70b")
+            .unwrap();
         assert_eq!(groq.1, ChamberStatus::Unconfigured);
         assert!(!groq.4);
 
-        let cf = summary.iter().find(|(id, ..)| id == "cloudflare_llama").unwrap();
+        let cf = summary
+            .iter()
+            .find(|(id, ..)| id == "cloudflare_llama")
+            .unwrap();
         assert_eq!(cf.1, ChamberStatus::Ready);
         assert!(cf.4);
 
