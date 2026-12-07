@@ -10,6 +10,10 @@ pub struct SessionStore {
 
 /// Public room history is a bounded recent feed, not a permanent archive.
 pub const CLUB_HISTORY_PER_SCENE: usize = 1000;
+/// Club social feed posts retained per club (Home Node, not Firebase).
+pub const CLUB_SOCIAL_POSTS_PER_CLUB: usize = 1000;
+/// Direct-message history retained per club conversation pair.
+pub const CLUB_DM_HISTORY_PER_THREAD: usize = 1000;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct ClubPresence {
@@ -25,6 +29,36 @@ pub struct ClubMessage {
     pub scene: String,
     pub text: String,
     pub sent_at_s: u64,
+}
+
+/// Durable club social-feed post (replaces Fluoridian/Firebase club posts).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ClubSocialPost {
+    pub id: i64,
+    pub club_id: String,
+    pub author_did: String,
+    pub body: String,
+    pub created_at_s: u64,
+}
+
+/// Direct message between two club principals on the Home Node.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ClubDirectMessage {
+    pub id: i64,
+    pub club_id: String,
+    pub from_did: String,
+    pub to_did: String,
+    pub body: String,
+    pub created_at_s: u64,
+}
+
+/// Latest DM thread summary for the authenticated principal in one club.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ClubDmThread {
+    pub club_id: String,
+    pub peer_did: String,
+    pub last_message_at_s: u64,
+    pub last_preview: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -293,6 +327,28 @@ fn valid_club_scene(scene: &str) -> bool {
     matches!(scene, "Atlantis:surface" | "Atlantis:dungeon:1")
 }
 
+fn valid_club_id(raw: &str) -> bool {
+    uuid::Uuid::parse_str(raw.trim()).is_ok()
+}
+
+fn valid_club_principal(did: &str) -> bool {
+    let trimmed = did.trim();
+    trimmed.starts_with("did:atlantis:")
+        && trimmed.len() > "did:atlantis:".len()
+        && trimmed.len() <= 128
+        && !trimmed.chars().any(char::is_control)
+}
+
+fn valid_social_body(text: &str, max_chars: usize) -> Result<&str, String> {
+    let body = text.trim();
+    if body.is_empty() || body.chars().count() > max_chars || body.chars().any(char::is_control) {
+        return Err(format!(
+            "Body must contain 1-{max_chars} printable characters"
+        ));
+    }
+    Ok(body)
+}
+
 fn valid_node_identifier(raw: &str) -> bool {
     let s = raw.trim();
     !s.is_empty()
@@ -412,6 +468,31 @@ impl SessionStore {
             CREATE INDEX IF NOT EXISTS club_messages_scene_id ON club_messages(scene, id);
             CREATE INDEX IF NOT EXISTS club_messages_principal_id ON club_messages(principal, id);
             CREATE TABLE IF NOT EXISTS club_message_rates (
+                principal TEXT PRIMARY KEY, sent_at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS club_social_posts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                club_id TEXT NOT NULL,
+                author TEXT NOT NULL,
+                body TEXT NOT NULL,
+                created_at INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS club_social_posts_club_id
+                ON club_social_posts(club_id, id);
+            CREATE INDEX IF NOT EXISTS club_social_posts_author_id
+                ON club_social_posts(author, id);
+            CREATE TABLE IF NOT EXISTS club_social_post_rates (
+                principal TEXT PRIMARY KEY, sent_at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS club_direct_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                club_id TEXT NOT NULL,
+                from_did TEXT NOT NULL,
+                to_did TEXT NOT NULL,
+                body TEXT NOT NULL,
+                created_at INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS club_dms_thread_id
+                ON club_direct_messages(club_id, from_did, to_did, id);
+            CREATE INDEX IF NOT EXISTS club_dms_peer_id
+                ON club_direct_messages(club_id, to_did, from_did, id);
+            CREATE TABLE IF NOT EXISTS club_dm_rates (
                 principal TEXT PRIMARY KEY, sent_at INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS node_browser_sessions (
                 session_id TEXT PRIMARY KEY, principal TEXT NOT NULL,
@@ -725,6 +806,279 @@ impl SessionStore {
         messages.reverse();
         Ok(messages)
     }
+
+    pub fn create_club_social_post(
+        &mut self,
+        author_did: &str,
+        club_id: &str,
+        body: &str,
+        now: u64,
+    ) -> Result<ClubSocialPost, String> {
+        if !valid_club_id(club_id) {
+            return Err("club_id must be a UUID".into());
+        }
+        if !valid_club_principal(author_did) {
+            return Err("Invalid author DID".into());
+        }
+        let body = valid_social_body(body, 2000)?;
+        let club_id = club_id.trim();
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let last: Option<u64> = tx
+            .query_row(
+                "SELECT sent_at FROM club_social_post_rates WHERE principal=?1",
+                [author_did],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if last.is_some_and(|sent| now < sent.saturating_add(2)) {
+            return Err("Publish posts at least two seconds apart".into());
+        }
+        tx.execute(
+            "INSERT INTO club_social_posts(club_id,author,body,created_at) VALUES (?1,?2,?3,?4)",
+            params![club_id, author_did, body, now],
+        )
+        .map_err(|e| e.to_string())?;
+        let post = ClubSocialPost {
+            id: tx.last_insert_rowid(),
+            club_id: club_id.into(),
+            author_did: author_did.into(),
+            body: body.into(),
+            created_at_s: now,
+        };
+        tx.execute(
+            "INSERT INTO club_social_post_rates VALUES (?1,?2) ON CONFLICT(principal)
+            DO UPDATE SET sent_at=excluded.sent_at",
+            params![author_did, now],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM club_social_posts WHERE club_id=?1 AND id NOT IN
+            (SELECT id FROM club_social_posts WHERE club_id=?1 ORDER BY id DESC LIMIT ?2)",
+            params![club_id, CLUB_SOCIAL_POSTS_PER_CLUB as i64],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(post)
+    }
+
+    pub fn club_social_posts(
+        &self,
+        club_id: &str,
+        after: i64,
+    ) -> Result<Vec<ClubSocialPost>, String> {
+        if !valid_club_id(club_id) {
+            return Err("club_id must be a UUID".into());
+        }
+        let mut query = self
+            .db
+            .prepare(
+                "SELECT id,club_id,author,body,created_at FROM club_social_posts
+            WHERE club_id=?1 AND id>?2 ORDER BY id DESC LIMIT 100",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = query
+            .query_map(params![club_id.trim(), after.max(0)], |row| {
+                Ok(ClubSocialPost {
+                    id: row.get(0)?,
+                    club_id: row.get(1)?,
+                    author_did: row.get(2)?,
+                    body: row.get(3)?,
+                    created_at_s: row.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut posts = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        posts.reverse();
+        Ok(posts)
+    }
+
+    pub fn delete_club_social_post(
+        &mut self,
+        author_did: &str,
+        post_id: i64,
+    ) -> Result<(), String> {
+        if post_id <= 0 {
+            return Err("Invalid post id".into());
+        }
+        let changed = self
+            .db
+            .execute(
+                "DELETE FROM club_social_posts WHERE id=?1 AND author=?2",
+                params![post_id, author_did],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed == 0 {
+            return Err("Post not found or not owned by caller".into());
+        }
+        Ok(())
+    }
+
+    pub fn send_club_dm(
+        &mut self,
+        from_did: &str,
+        club_id: &str,
+        to_did: &str,
+        body: &str,
+        now: u64,
+    ) -> Result<ClubDirectMessage, String> {
+        if !valid_club_id(club_id) {
+            return Err("club_id must be a UUID".into());
+        }
+        if !valid_club_principal(from_did) || !valid_club_principal(to_did) {
+            return Err("Invalid principal DID".into());
+        }
+        let to_did = to_did.trim();
+        if from_did == to_did {
+            return Err("Cannot DM yourself".into());
+        }
+        let body = valid_social_body(body, 500)?;
+        let club_id = club_id.trim();
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let last: Option<u64> = tx
+            .query_row(
+                "SELECT sent_at FROM club_dm_rates WHERE principal=?1",
+                [from_did],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if last.is_some_and(|sent| now < sent.saturating_add(2)) {
+            return Err("Send DMs at least two seconds apart".into());
+        }
+        tx.execute(
+            "INSERT INTO club_direct_messages(club_id,from_did,to_did,body,created_at)
+            VALUES (?1,?2,?3,?4,?5)",
+            params![club_id, from_did, to_did, body, now],
+        )
+        .map_err(|e| e.to_string())?;
+        let message = ClubDirectMessage {
+            id: tx.last_insert_rowid(),
+            club_id: club_id.into(),
+            from_did: from_did.into(),
+            to_did: to_did.into(),
+            body: body.into(),
+            created_at_s: now,
+        };
+        tx.execute(
+            "INSERT INTO club_dm_rates VALUES (?1,?2) ON CONFLICT(principal)
+            DO UPDATE SET sent_at=excluded.sent_at",
+            params![from_did, now],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM club_direct_messages WHERE club_id=?1
+            AND ((from_did=?2 AND to_did=?3) OR (from_did=?3 AND to_did=?2))
+            AND id NOT IN (
+                SELECT id FROM club_direct_messages WHERE club_id=?1
+                AND ((from_did=?2 AND to_did=?3) OR (from_did=?3 AND to_did=?2))
+                ORDER BY id DESC LIMIT ?4
+            )",
+            params![club_id, from_did, to_did, CLUB_DM_HISTORY_PER_THREAD as i64],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(message)
+    }
+
+    pub fn club_dms(
+        &self,
+        principal_did: &str,
+        club_id: &str,
+        peer_did: &str,
+        after: i64,
+    ) -> Result<Vec<ClubDirectMessage>, String> {
+        if !valid_club_id(club_id) {
+            return Err("club_id must be a UUID".into());
+        }
+        if !valid_club_principal(principal_did) || !valid_club_principal(peer_did) {
+            return Err("Invalid principal DID".into());
+        }
+        let peer_did = peer_did.trim();
+        if principal_did == peer_did {
+            return Err("Cannot open a DM thread with yourself".into());
+        }
+        let mut query = self
+            .db
+            .prepare(
+                "SELECT id,club_id,from_did,to_did,body,created_at FROM club_direct_messages
+            WHERE club_id=?1
+              AND ((from_did=?2 AND to_did=?3) OR (from_did=?3 AND to_did=?2))
+              AND id>?4
+            ORDER BY id DESC LIMIT 100",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = query
+            .query_map(
+                params![club_id.trim(), principal_did, peer_did, after.max(0)],
+                |row| {
+                    Ok(ClubDirectMessage {
+                        id: row.get(0)?,
+                        club_id: row.get(1)?,
+                        from_did: row.get(2)?,
+                        to_did: row.get(3)?,
+                        body: row.get(4)?,
+                        created_at_s: row.get(5)?,
+                    })
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        let mut messages = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        messages.reverse();
+        Ok(messages)
+    }
+
+    pub fn club_dm_threads(
+        &self,
+        principal_did: &str,
+        club_id: &str,
+    ) -> Result<Vec<ClubDmThread>, String> {
+        if !valid_club_id(club_id) {
+            return Err("club_id must be a UUID".into());
+        }
+        if !valid_club_principal(principal_did) {
+            return Err("Invalid principal DID".into());
+        }
+        let mut query = self
+            .db
+            .prepare(
+                "SELECT t.peer_did, d.created_at, d.body
+            FROM (
+                SELECT CASE WHEN from_did=?2 THEN to_did ELSE from_did END AS peer_did,
+                       MAX(id) AS max_id
+                FROM club_direct_messages
+                WHERE club_id=?1 AND (from_did=?2 OR to_did=?2)
+                GROUP BY peer_did
+            ) t
+            INNER JOIN club_direct_messages d ON d.id = t.max_id
+            ORDER BY d.created_at DESC, t.peer_did ASC
+            LIMIT 100",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = query
+            .query_map(params![club_id.trim(), principal_did], |row| {
+                Ok(ClubDmThread {
+                    club_id: club_id.trim().into(),
+                    peer_did: row.get(0)?,
+                    last_message_at_s: row.get(1)?,
+                    last_preview: row.get(2)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
     pub fn issue_wallet_challenge(
         &mut self,
         principal: &str,
@@ -2120,6 +2474,75 @@ mod tests {
         drop(store);
         std::fs::remove_file(path).unwrap();
     }
+
+    #[test]
+    fn club_social_posts_and_dms_are_home_node_scoped_without_firebase() {
+        let path =
+            std::env::temp_dir().join(format!("club-social-{}.sqlite", uuid::Uuid::new_v4()));
+        let mut store = SessionStore::open(&path).unwrap();
+        let club = uuid::Uuid::new_v4().to_string();
+        let alice = "did:atlantis:alice";
+        let bob = "did:atlantis:bob";
+        let carol = "did:atlantis:carol";
+
+        assert!(store
+            .create_club_social_post(alice, "not-a-uuid", "hello", 100)
+            .is_err());
+        let post = store
+            .create_club_social_post(alice, &club, "club night tomorrow", 100)
+            .unwrap();
+        assert_eq!(post.author_did, alice);
+        assert!(store
+            .create_club_social_post(alice, &club, "too soon", 101)
+            .is_err());
+        let second = store
+            .create_club_social_post(bob, &club, "bringing snacks", 102)
+            .unwrap();
+        let feed = store.club_social_posts(&club, 0).unwrap();
+        assert_eq!(
+            feed.iter().map(|p| p.body.as_str()).collect::<Vec<_>>(),
+            vec!["club night tomorrow", "bringing snacks"]
+        );
+        assert!(store.delete_club_social_post(bob, post.id).is_err());
+        store.delete_club_social_post(alice, post.id).unwrap();
+        assert_eq!(store.club_social_posts(&club, 0).unwrap().len(), 1);
+        assert_eq!(store.club_social_posts(&club, 0).unwrap()[0].id, second.id);
+
+        assert!(store
+            .send_club_dm(alice, &club, alice, "noop", 200)
+            .is_err());
+        let dm = store
+            .send_club_dm(alice, &club, bob, "see you at the door", 200)
+            .unwrap();
+        assert_eq!(dm.to_did, bob);
+        assert!(store.send_club_dm(alice, &club, bob, "spam", 201).is_err());
+        store
+            .send_club_dm(bob, &club, alice, "already here", 202)
+            .unwrap();
+        store
+            .send_club_dm(alice, &club, carol, "separate thread", 204)
+            .unwrap();
+        let thread = store.club_dms(alice, &club, bob, 0).unwrap();
+        assert_eq!(
+            thread.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(),
+            vec!["see you at the door", "already here"]
+        );
+        let threads = store.club_dm_threads(alice, &club).unwrap();
+        assert_eq!(threads.len(), 2);
+        assert_eq!(threads[0].peer_did, carol);
+        assert_eq!(threads[0].last_preview, "separate thread");
+        assert_eq!(threads[1].peer_did, bob);
+        assert_eq!(threads[1].last_preview, "already here");
+        assert!(store.club_dms(carol, &club, bob, 0).unwrap().is_empty());
+
+        drop(store);
+        let store = SessionStore::open(&path).unwrap();
+        assert_eq!(store.club_social_posts(&club, 0).unwrap().len(), 1);
+        assert_eq!(store.club_dms(alice, &club, bob, 0).unwrap().len(), 2);
+        drop(store);
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn wallet_challenge_and_link_survive_restart_without_replay_or_theft() {
         use ed25519_dalek::Signer;
