@@ -43,7 +43,8 @@ use uuid::Uuid;
 // ============================================================================
 
 use atlantis_protocol::{
-    ClubGraduationCertificate, LocationDisclosurePolicy, PearlEnclaveIdentity,
+    ClubGraduationCertificate, ClubInvite, ClubMemberGrant, ClubMembershipLedger, ClubProfile,
+    ClubRole, DigitalDoorPass, LocationDisclosurePolicy, MembershipTier, PearlEnclaveIdentity,
     PrivateLocationTelemetry, PublicLocationDisclosure,
 };
 use std::collections::HashMap;
@@ -120,6 +121,18 @@ impl ClubOfficerRole {
             self,
             Self::PresidentOrMaster | Self::SergeantAtArmsOrMarshal | Self::TylerOrEnforcer
         )
+    }
+
+    /// Maps a social [`ClubRole`] onto the Home Node operative ladder used by
+    /// [`OperativeRecord`] after invite/join or DoorPass membership admission.
+    pub fn from_social_role(role: ClubRole) -> Self {
+        match role {
+            ClubRole::Host => Self::PresidentOrMaster,
+            ClubRole::Curator | ClubRole::Moderator => Self::Secretary,
+            ClubRole::DoorStaff => Self::TylerOrEnforcer,
+            ClubRole::Member => Self::FullPatchedMember,
+            ClubRole::Guest => Self::ProspectOrInitiate,
+        }
     }
 }
 
@@ -998,6 +1011,10 @@ pub struct ClubHomeNode {
     pub dtn_store: DtnBundleStore,
     pub jwks_verifier: GoogleJwksVerifier,
     pub registry: ClubHomeNodeRegistry,
+    /// Optional social club profile (`host_did` + multi-officer roster).
+    pub club_profile: Option<ClubProfile>,
+    /// Durable member grants and invite/join ledger (DigitalDoorPass-linked).
+    pub membership: ClubMembershipLedger,
     pub active_door_passes: std::collections::HashMap<Uuid, atlantis_protocol::DigitalDoorPass>,
     pub installed_extensions: std::collections::HashMap<Uuid, atlantis_protocol::MiniAppManifest>,
     pub extension_grants: std::collections::HashMap<Uuid, atlantis_protocol::ExtensionGrant>,
@@ -1047,6 +1064,8 @@ impl ClubHomeNode {
             dtn_store: DtnBundleStore::new(true),
             jwks_verifier: GoogleJwksVerifier::new("atlantis-club-oauth-client"),
             registry,
+            club_profile: None,
+            membership: ClubMembershipLedger::default(),
             active_door_passes: std::collections::HashMap::new(),
             installed_extensions,
             extension_grants: std::collections::HashMap::new(),
@@ -1056,6 +1075,241 @@ impl ClubHomeNode {
             studio_room,
             subscription_ledger,
         }
+    }
+
+    /// Boots (or replaces) the social [`ClubProfile`], seeding the host as founding officer.
+    pub fn bootstrap_club_profile(
+        &mut self,
+        profile: ClubProfile,
+    ) -> Result<(), atlantis_protocol::AtlantisProtocolError> {
+        self.membership.ensure_club(profile.id)?;
+        let host_grant = ClubMemberGrant::issue(
+            &self.registry.club_identity,
+            profile.id,
+            &profile.host_did,
+            ClubRole::Host,
+            MembershipTier::VipPatron,
+            profile.created_at_s,
+            None,
+            None,
+        )?;
+        self.membership.upsert_grant(host_grant)?;
+        self.club_profile = Some(profile);
+        Ok(())
+    }
+
+    fn require_profile(&self) -> Result<&ClubProfile, atlantis_protocol::AtlantisProtocolError> {
+        self.club_profile.as_ref().ok_or_else(|| {
+            atlantis_protocol::AtlantisProtocolError::MembershipError(
+                "club profile not bootstrapped".to_string(),
+            )
+        })
+    }
+
+    fn actor_may_grant(
+        &self,
+        actor_did: &str,
+    ) -> Result<(), atlantis_protocol::AtlantisProtocolError> {
+        let profile = self.require_profile()?;
+        if profile.is_officer(actor_did) {
+            return Ok(());
+        }
+        if let Some(grant) = self.membership.grants.get(actor_did) {
+            if grant.role.can_grant_membership() {
+                return Ok(());
+            }
+        }
+        Err(atlantis_protocol::AtlantisProtocolError::MembershipError(
+            "actor lacks grant/officer authority".to_string(),
+        ))
+    }
+
+    fn actor_may_invite(
+        &self,
+        actor_did: &str,
+    ) -> Result<(), atlantis_protocol::AtlantisProtocolError> {
+        let profile = self.require_profile()?;
+        if profile.is_officer(actor_did) {
+            return Ok(());
+        }
+        if let Some(grant) = self.membership.grants.get(actor_did) {
+            if grant.role.can_issue_invites() {
+                return Ok(());
+            }
+        }
+        Err(atlantis_protocol::AtlantisProtocolError::MembershipError(
+            "actor lacks invite authority".to_string(),
+        ))
+    }
+
+    /// Adds a social officer DID on the profile (host or existing officer only).
+    pub fn add_social_officer(
+        &mut self,
+        actor_did: &str,
+        officer_did: &str,
+    ) -> Result<(), atlantis_protocol::AtlantisProtocolError> {
+        self.actor_may_grant(actor_did)?;
+        let profile = self.club_profile.as_mut().ok_or_else(|| {
+            atlantis_protocol::AtlantisProtocolError::MembershipError(
+                "club profile not bootstrapped".to_string(),
+            )
+        })?;
+        profile.add_officer(officer_did);
+        Ok(())
+    }
+
+    /// Issues a redeemable invite code for club join.
+    pub fn issue_member_invite(
+        &mut self,
+        actor_did: &str,
+        role_on_join: ClubRole,
+        tier_on_join: MembershipTier,
+        max_redemptions: u32,
+        expires_at_s: u64,
+        invite_code: &str,
+    ) -> Result<ClubInvite, atlantis_protocol::AtlantisProtocolError> {
+        self.actor_may_invite(actor_did)?;
+        let club_id = self.require_profile()?.id;
+        let invite = ClubInvite::issue(
+            &self.registry.club_identity,
+            club_id,
+            role_on_join,
+            tier_on_join,
+            max_redemptions,
+            expires_at_s,
+            invite_code,
+        )?;
+        self.membership.register_invite(invite.clone())?;
+        Ok(invite)
+    }
+
+    /// Redeems an invite into a membership grant and graduates an [`OperativeRecord`].
+    pub fn redeem_member_invite(
+        &mut self,
+        invite_id: Uuid,
+        invite_code: &str,
+        member_did: &str,
+        callsign: &str,
+        now_s: u64,
+        graduate_validity_s: u64,
+    ) -> Result<
+        (ClubMemberGrant, ClubGraduationCertificate),
+        atlantis_protocol::AtlantisProtocolError,
+    > {
+        let grant = self.membership.redeem_invite(
+            invite_id,
+            invite_code,
+            member_did,
+            &self.registry.club_identity,
+            now_s,
+            None,
+        )?;
+        let cert = self.registry.graduate_initiate(
+            member_did,
+            callsign,
+            ClubOfficerRole::from_social_role(grant.role),
+            vec!["membership:invite".to_string()],
+            now_s,
+            graduate_validity_s,
+            LocationDisclosurePolicy::ObfuscatedSector { sector_id: 1001 },
+        )?;
+        Ok((grant, cert))
+    }
+
+    /// Direct officer/host grant of membership (no invite code).
+    #[allow(clippy::too_many_arguments)]
+    pub fn grant_membership(
+        &mut self,
+        actor_did: &str,
+        member_did: &str,
+        callsign: &str,
+        role: ClubRole,
+        tier: MembershipTier,
+        now_s: u64,
+        expires_at_s: Option<u64>,
+        graduate_validity_s: u64,
+    ) -> Result<
+        (ClubMemberGrant, ClubGraduationCertificate),
+        atlantis_protocol::AtlantisProtocolError,
+    > {
+        self.actor_may_grant(actor_did)?;
+        let club_id = self.require_profile()?.id;
+        let grant = ClubMemberGrant::issue(
+            &self.registry.club_identity,
+            club_id,
+            member_did,
+            role,
+            tier,
+            now_s,
+            expires_at_s,
+            None,
+        )?;
+        self.membership.upsert_grant(grant.clone())?;
+        if role.is_social_officer() {
+            if let Some(profile) = self.club_profile.as_mut() {
+                profile.add_officer(member_did);
+            }
+        }
+        let cert = self.registry.graduate_initiate(
+            member_did,
+            callsign,
+            ClubOfficerRole::from_social_role(role),
+            vec!["membership:grant".to_string()],
+            now_s,
+            graduate_validity_s,
+            LocationDisclosurePolicy::ObfuscatedSector { sector_id: 1001 },
+        )?;
+        Ok((grant, cert))
+    }
+
+    /// Issues a standing membership DigitalDoorPass and admits the holder.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_and_admit_membership_pass(
+        &mut self,
+        actor_did: &str,
+        member_did: &str,
+        callsign: &str,
+        role: ClubRole,
+        tier: MembershipTier,
+        now_s: u64,
+        valid_until_s: u64,
+        graduate_validity_s: u64,
+    ) -> Result<
+        (DigitalDoorPass, ClubMemberGrant, ClubGraduationCertificate),
+        atlantis_protocol::AtlantisProtocolError,
+    > {
+        self.actor_may_grant(actor_did)?;
+        let club_id = self.require_profile()?.id;
+        let pass = DigitalDoorPass::issue_membership(
+            &self.registry.club_identity,
+            club_id,
+            member_did,
+            tier,
+            now_s,
+            valid_until_s,
+        )?;
+        let grant = self.membership.admit_via_door_pass(
+            &pass,
+            &self.registry.club_identity,
+            now_s,
+            role,
+        )?;
+        self.verify_and_admit_door_pass(pass.clone(), now_s)?;
+        if role.is_social_officer() {
+            if let Some(profile) = self.club_profile.as_mut() {
+                profile.add_officer(member_did);
+            }
+        }
+        let cert = self.registry.graduate_initiate(
+            member_did,
+            callsign,
+            ClubOfficerRole::from_social_role(role),
+            vec!["membership:door_pass".to_string()],
+            now_s,
+            graduate_validity_s,
+            LocationDisclosurePolicy::ObfuscatedSector { sector_id: 1001 },
+        )?;
+        Ok((pass, grant, cert))
     }
 
     /// Processes a job request from a member app (Food Delivery, DJ Gig, Car Mechanic, Compute),
@@ -1402,13 +1656,8 @@ mod tests {
     #[test]
     fn oidc_and_wallet_fail_closed() {
         let mut verifier = GoogleJwksVerifier::new("client");
-        // Synthetic fail-closed vector (assembled at runtime so scanners do not treat it as a live JWT).
-        let forged = [
-            "eyJhbGciOiJSUzI1NiJ9",
-            "eyJzdWIiOiJhIn0",
-            "not-a-live-credential-signature",
-        ]
-        .join(".");
+        // Obviously synthetic fail-closed vector (not a live credential; no JWT-shaped literals).
+        let forged = ["TEST_OIDC_HEADER", "TEST_OIDC_PAYLOAD", "TEST_OIDC_SIG"].join(".");
         assert!(verifier.verify_and_bind_jwt(&forged).is_err());
         let wallet = PearlEnclaveIdentity::from_label("wallet-security-test");
         let address = wallet
@@ -1626,5 +1875,97 @@ mod tests {
             .register_extension_grant(grant)
             .expect("Grant registration failed");
         assert!(registered);
+    }
+
+    #[test]
+    fn test_multi_member_grants_invite_join_and_door_pass() {
+        let mut node = ClubHomeNode::new("club-member-grants", 0.02);
+        let host = PearlEnclaveIdentity::from_label("grants-host");
+        let officer = PearlEnclaveIdentity::from_label("grants-officer");
+        let joiner = PearlEnclaveIdentity::from_label("grants-joiner");
+        let pass_member = PearlEnclaveIdentity::from_label("grants-pass-member");
+        let club_id = Uuid::new_v4();
+        let now = 1_700_000_000_u64;
+
+        let profile = ClubProfile::new(
+            club_id,
+            "Slipstream Collective",
+            "Multi-member social club",
+            atlantis_protocol::ClubCategory::GeneralSocial,
+            host.did(),
+            "https://home.example/slipstream",
+            vec!["nightlife".to_string()],
+            now,
+        );
+        node.bootstrap_club_profile(profile)
+            .expect("bootstrap profile");
+        assert!(node.membership.active_grant(host.did(), now).is_some());
+
+        node.add_social_officer(host.did(), officer.did())
+            .expect("add officer");
+        assert!(node
+            .club_profile
+            .as_ref()
+            .expect("profile")
+            .is_officer(officer.did()));
+
+        let invite = node
+            .issue_member_invite(
+                officer.did(),
+                ClubRole::Member,
+                MembershipTier::ActiveMember,
+                1,
+                now + 86_400,
+                "join-code-alpha",
+            )
+            .expect("issue invite");
+        let (grant, cert) = node
+            .redeem_member_invite(
+                invite.invite_id,
+                "join-code-alpha",
+                joiner.did(),
+                "Joiner-1",
+                now + 10,
+                86400 * 30,
+            )
+            .expect("redeem invite");
+        assert_eq!(grant.role, ClubRole::Member);
+        assert_eq!(cert.node_did, joiner.did());
+        assert_eq!(
+            node.registry
+                .operatives
+                .get(joiner.did())
+                .expect("operative")
+                .primary_role,
+            ClubOfficerRole::FullPatchedMember
+        );
+
+        let (_pass, pass_grant, _) = node
+            .issue_and_admit_membership_pass(
+                host.did(),
+                pass_member.did(),
+                "Pass-1",
+                ClubRole::DoorStaff,
+                MembershipTier::VipPatron,
+                now + 20,
+                now + 7 * 86_400,
+                86400 * 30,
+            )
+            .expect("door pass membership");
+        assert!(pass_grant.door_pass_id.is_some());
+        assert!(node
+            .club_profile
+            .as_ref()
+            .expect("profile")
+            .is_officer(pass_member.did()));
+        assert_eq!(
+            node.registry
+                .operatives
+                .get(pass_member.did())
+                .expect("operative")
+                .primary_role,
+            ClubOfficerRole::TylerOrEnforcer
+        );
+        assert_eq!(node.membership.list_active_members(now + 20).len(), 3);
     }
 }

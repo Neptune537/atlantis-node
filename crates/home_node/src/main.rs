@@ -83,6 +83,62 @@ pub struct UpdateRoleRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BootstrapClubProfileRequest {
+    pub profile: atlantis_protocol::ClubProfile,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddSocialOfficerRequest {
+    pub actor_did: String,
+    pub officer_did: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IssueMemberInviteRequest {
+    pub actor_did: String,
+    pub role_on_join: atlantis_protocol::ClubRole,
+    pub tier_on_join: atlantis_protocol::MembershipTier,
+    pub max_redemptions: u32,
+    pub expires_at_s: u64,
+    pub invite_code: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedeemMemberInviteRequest {
+    pub invite_id: Uuid,
+    pub invite_code: String,
+    pub member_did: String,
+    pub callsign: String,
+    #[serde(default)]
+    pub validity_days: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrantMembershipRequest {
+    pub actor_did: String,
+    pub member_did: String,
+    pub callsign: String,
+    pub role: atlantis_protocol::ClubRole,
+    pub tier: atlantis_protocol::MembershipTier,
+    #[serde(default)]
+    pub expires_at_s: Option<u64>,
+    #[serde(default)]
+    pub validity_days: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IssueMembershipPassRequest {
+    pub actor_did: String,
+    pub member_did: String,
+    pub callsign: String,
+    pub role: atlantis_protocol::ClubRole,
+    pub tier: atlantis_protocol::MembershipTier,
+    pub valid_until_s: u64,
+    #[serde(default)]
+    pub validity_days: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProvisionStoreStakeRequest {
     pub node_account: Uuid,
     pub network_pool_treasury: Uuid,
@@ -725,6 +781,155 @@ async fn post_assign_role(
         .assign_officer_role(&req.node_did, req.new_role)
         .map(|_| StatusCode::OK)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+}
+
+async fn get_club_profile(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<atlantis_protocol::ClubProfile>, (StatusCode, String)> {
+    let node = state.home_node.read().await;
+    node.club_profile.clone().map(Json).ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            "club profile not bootstrapped".into(),
+        )
+    })
+}
+
+async fn get_club_members(
+    State(state): State<Arc<AppState>>,
+) -> Json<Vec<atlantis_protocol::ClubMemberGrant>> {
+    let node = state.home_node.read().await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    Json(
+        node.membership
+            .list_active_members(now)
+            .into_iter()
+            .cloned()
+            .collect(),
+    )
+}
+
+async fn post_bootstrap_club_profile(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<BootstrapClubProfileRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let mut node = state.home_node.write().await;
+    node.bootstrap_club_profile(req.profile)
+        .map(|_| StatusCode::OK)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+}
+
+async fn post_add_social_officer(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AddSocialOfficerRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let mut node = state.home_node.write().await;
+    node.add_social_officer(&req.actor_did, &req.officer_did)
+        .map(|_| StatusCode::OK)
+        .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))
+}
+
+async fn post_issue_member_invite(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<IssueMemberInviteRequest>,
+) -> Result<Json<atlantis_protocol::ClubInvite>, (StatusCode, String)> {
+    let mut node = state.home_node.write().await;
+    node.issue_member_invite(
+        &req.actor_did,
+        req.role_on_join,
+        req.tier_on_join,
+        req.max_redemptions,
+        req.expires_at_s,
+        &req.invite_code,
+    )
+    .map(Json)
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+}
+
+async fn post_redeem_member_invite(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RedeemMemberInviteRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut node = state.home_node.write().await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let validity = req.validity_days.unwrap_or(365).saturating_mul(86400);
+    let (grant, cert) = node
+        .redeem_member_invite(
+            req.invite_id,
+            &req.invite_code,
+            &req.member_did,
+            &req.callsign,
+            now,
+            validity,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "grant": grant,
+        "certificate": cert,
+    })))
+}
+
+async fn post_grant_membership(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<GrantMembershipRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut node = state.home_node.write().await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let validity = req.validity_days.unwrap_or(365).saturating_mul(86400);
+    let (grant, cert) = node
+        .grant_membership(
+            &req.actor_did,
+            &req.member_did,
+            &req.callsign,
+            req.role,
+            req.tier,
+            now,
+            req.expires_at_s,
+            validity,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "grant": grant,
+        "certificate": cert,
+    })))
+}
+
+async fn post_issue_membership_pass(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<IssueMembershipPassRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut node = state.home_node.write().await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let validity = req.validity_days.unwrap_or(365).saturating_mul(86400);
+    let (pass, grant, cert) = node
+        .issue_and_admit_membership_pass(
+            &req.actor_did,
+            &req.member_did,
+            &req.callsign,
+            req.role,
+            req.tier,
+            now,
+            req.valid_until_s,
+            validity,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "pass": pass,
+        "grant": grant,
+        "certificate": cert,
+    })))
 }
 
 // ============================================================================
@@ -1935,8 +2140,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/marketplace/tasks", get(get_marketplace_tasks).post(post_create_task))
         .route("/api/founding-guild/redeem", post(post_redeem_founding_guild))
         .route("/api/club/officers", get(get_club_officers))
-        .route("/api/club/graduate", axum::routing::post(post_graduate_initiate))
-        .route("/api/club/officers/assign", axum::routing::post(post_assign_role))
+        .route(
+            "/api/club/graduate",
+            axum::routing::post(post_graduate_initiate),
+        )
+        .route(
+            "/api/club/officers/assign",
+            axum::routing::post(post_assign_role),
+        )
+        .route("/api/club/profile", get(get_club_profile))
+        .route(
+            "/api/club/profile/bootstrap",
+            axum::routing::post(post_bootstrap_club_profile),
+        )
+        .route(
+            "/api/club/officers/social",
+            axum::routing::post(post_add_social_officer),
+        )
+        .route("/api/club/members", get(get_club_members))
+        .route(
+            "/api/club/members/grant",
+            axum::routing::post(post_grant_membership),
+        )
+        .route(
+            "/api/club/invites",
+            axum::routing::post(post_issue_member_invite),
+        )
+        .route(
+            "/api/club/invites/redeem",
+            axum::routing::post(post_redeem_member_invite),
+        )
+        .route(
+            "/api/club/membership-pass",
+            axum::routing::post(post_issue_membership_pass),
+        )
         // Charter plugin routes for daemons in Nautilus office
         .route("/api/charter/strategies", get(get_charter_strategies))
         .route("/api/charter/strategy/toggle", axum::routing::post(post_toggle_charter_strategy))

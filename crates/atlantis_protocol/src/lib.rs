@@ -53,6 +53,8 @@ pub enum AtlantisProtocolError {
     GeoProximityVerificationFailed,
     #[error("PoH Canary challenge verification failed")]
     CanaryVerificationFailed,
+    #[error("Club membership error: {0}")]
+    MembershipError(String),
 }
 
 // ============================================================================
