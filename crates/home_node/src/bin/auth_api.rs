@@ -119,6 +119,44 @@ struct ClubMessageRequest {
     scene: String,
     text: String,
 }
+#[derive(Deserialize)]
+struct ClubSocialFeedQuery {
+    club_id: String,
+    #[serde(default)]
+    after: i64,
+}
+#[derive(Deserialize)]
+struct ClubSocialPostRequest {
+    club_id: String,
+    body: String,
+}
+#[derive(Deserialize)]
+struct ClubDmQuery {
+    club_id: String,
+    peer_did: String,
+    #[serde(default)]
+    after: i64,
+}
+#[derive(Deserialize)]
+struct ClubDmThreadsQuery {
+    club_id: String,
+}
+#[derive(Deserialize)]
+struct ClubDmRequest {
+    club_id: String,
+    peer_did: String,
+    body: String,
+}
+fn sessions_lock(
+    state: &AppState,
+) -> Result<std::sync::MutexGuard<'_, home_node::sessions::SessionStore>, (StatusCode, String)> {
+    state.sessions.lock().map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Club store unavailable".into(),
+        )
+    })
+}
 async fn get_club_presence(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -237,16 +275,80 @@ async fn post_club_message(
     Json(request): Json<ClubMessageRequest>,
 ) -> Result<Json<home_node::sessions::ClubMessage>, (StatusCode, String)> {
     let principal = authenticate_session(&state, &headers)?;
-    state
-        .sessions
-        .lock()
-        .map_err(|_| {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Club store unavailable".into(),
-            )
-        })?
+    sessions_lock(&state)?
         .post_club_message(&principal, &request.scene, &request.text, current_time()?)
+        .map(Json)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))
+}
+async fn get_club_social_posts(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<ClubSocialFeedQuery>,
+) -> Result<Json<Vec<home_node::sessions::ClubSocialPost>>, (StatusCode, String)> {
+    authenticate_session(&state, &headers)?;
+    sessions_lock(&state)?
+        .club_social_posts(&query.club_id, query.after)
+        .map(Json)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))
+}
+async fn post_club_social_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<ClubSocialPostRequest>,
+) -> Result<Json<home_node::sessions::ClubSocialPost>, (StatusCode, String)> {
+    let principal = authenticate_session(&state, &headers)?;
+    sessions_lock(&state)?
+        .create_club_social_post(&principal, &request.club_id, &request.body, current_time()?)
+        .map(Json)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))
+}
+async fn delete_club_social_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(post_id): Path<i64>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let principal = authenticate_session(&state, &headers)?;
+    sessions_lock(&state)?
+        .delete_club_social_post(&principal, post_id)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn get_club_dms(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<ClubDmQuery>,
+) -> Result<Json<Vec<home_node::sessions::ClubDirectMessage>>, (StatusCode, String)> {
+    let principal = authenticate_session(&state, &headers)?;
+    sessions_lock(&state)?
+        .club_dms(&principal, &query.club_id, &query.peer_did, query.after)
+        .map(Json)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))
+}
+async fn get_club_dm_threads(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<ClubDmThreadsQuery>,
+) -> Result<Json<Vec<home_node::sessions::ClubDmThread>>, (StatusCode, String)> {
+    let principal = authenticate_session(&state, &headers)?;
+    sessions_lock(&state)?
+        .club_dm_threads(&principal, &query.club_id)
+        .map(Json)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))
+}
+async fn post_club_dm(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<ClubDmRequest>,
+) -> Result<Json<home_node::sessions::ClubDirectMessage>, (StatusCode, String)> {
+    let principal = authenticate_session(&state, &headers)?;
+    sessions_lock(&state)?
+        .send_club_dm(
+            &principal,
+            &request.club_id,
+            &request.peer_did,
+            &request.body,
+            current_time()?,
+        )
         .map(Json)
         .map_err(|error| (StatusCode::BAD_REQUEST, error))
 }
@@ -1075,6 +1177,13 @@ fn auth_router(state: Arc<AppState>, origins: Vec<HeaderValue>) -> Router {
             "/api/auth/club/messages",
             get(get_club_messages).post(post_club_message),
         )
+        .route(
+            "/api/auth/club/posts",
+            get(get_club_social_posts).post(post_club_social_post),
+        )
+        .route("/api/auth/club/posts/:id", delete(delete_club_social_post))
+        .route("/api/auth/club/dms", get(get_club_dms).post(post_club_dm))
+        .route("/api/auth/club/dms/threads", get(get_club_dm_threads))
         .layer(DefaultBodyLimit::max(AUTH_JSON_LIMIT))
         .layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| {
@@ -1376,6 +1485,137 @@ mod tests {
             .unwrap();
         let message: home_node::sessions::ClubMessage = serde_json::from_slice(&body).unwrap();
         assert_eq!(message.principal_did, "did:atlantis:alice");
+    }
+
+    #[tokio::test]
+    async fn club_social_posts_and_dms_use_bearer_owner_not_firebase() {
+        let (router, _state, alice, bob) = fixture();
+        let club = uuid::Uuid::new_v4().to_string();
+        let create = |token: &str, body: &str| {
+            post(
+                "/api/auth/club/posts",
+                token,
+                serde_json::json!({"club_id": club, "body": body}).to_string(),
+            )
+        };
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(create("", "ghost"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let posted = router
+            .clone()
+            .oneshot(create(&alice, "home node feed"))
+            .await
+            .unwrap();
+        assert_eq!(posted.status(), StatusCode::OK);
+        let post_body = to_bytes(posted.into_body(), AUTH_JSON_LIMIT).await.unwrap();
+        let social: home_node::sessions::ClubSocialPost =
+            serde_json::from_slice(&post_body).unwrap();
+        assert_eq!(social.author_did, "did:atlantis:alice");
+        assert_eq!(social.body, "home node feed");
+
+        let feed_req = Request::builder()
+            .uri(format!("/api/auth/club/posts?club_id={club}"))
+            .header("authorization", format!("Bearer {bob}"))
+            .body(Body::empty())
+            .unwrap();
+        let feed = router.clone().oneshot(feed_req).await.unwrap();
+        assert_eq!(feed.status(), StatusCode::OK);
+        let feed_json: Vec<home_node::sessions::ClubSocialPost> =
+            serde_json::from_slice(&to_bytes(feed.into_body(), AUTH_JSON_LIMIT).await.unwrap())
+                .unwrap();
+        assert_eq!(feed_json.len(), 1);
+
+        let steal = Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/auth/club/posts/{}", social.id))
+            .header("authorization", format!("Bearer {bob}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(steal).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let dm = router
+            .clone()
+            .oneshot(post(
+                "/api/auth/club/dms",
+                &alice,
+                serde_json::json!({
+                    "club_id": club,
+                    "peer_did": "did:atlantis:bob",
+                    "body": "ping on home node"
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(dm.status(), StatusCode::OK);
+        let dm_body: home_node::sessions::ClubDirectMessage =
+            serde_json::from_slice(&to_bytes(dm.into_body(), AUTH_JSON_LIMIT).await.unwrap())
+                .unwrap();
+        assert_eq!(dm_body.from_did, "did:atlantis:alice");
+        assert_eq!(dm_body.to_did, "did:atlantis:bob");
+
+        let spoof = router
+            .clone()
+            .oneshot(post(
+                "/api/auth/club/dms",
+                &bob,
+                serde_json::json!({
+                    "club_id": club,
+                    "peer_did": "did:atlantis:alice",
+                    "body": "reply",
+                    "from_did": "did:atlantis:carol"
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(spoof.status(), StatusCode::OK);
+        let spoof_body: home_node::sessions::ClubDirectMessage =
+            serde_json::from_slice(&to_bytes(spoof.into_body(), AUTH_JSON_LIMIT).await.unwrap())
+                .unwrap();
+        assert_eq!(spoof_body.from_did, "did:atlantis:bob");
+
+        let history = Request::builder()
+            .uri(format!(
+                "/api/auth/club/dms?club_id={club}&peer_did=did:atlantis:alice"
+            ))
+            .header("authorization", format!("Bearer {bob}"))
+            .body(Body::empty())
+            .unwrap();
+        let history_res = router.clone().oneshot(history).await.unwrap();
+        assert_eq!(history_res.status(), StatusCode::OK);
+        let history_json: Vec<home_node::sessions::ClubDirectMessage> = serde_json::from_slice(
+            &to_bytes(history_res.into_body(), AUTH_JSON_LIMIT)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(history_json.len(), 2);
+
+        let threads = Request::builder()
+            .uri(format!("/api/auth/club/dms/threads?club_id={club}"))
+            .header("authorization", format!("Bearer {alice}"))
+            .body(Body::empty())
+            .unwrap();
+        let threads_res = router.oneshot(threads).await.unwrap();
+        assert_eq!(threads_res.status(), StatusCode::OK);
+        let threads_json: Vec<home_node::sessions::ClubDmThread> = serde_json::from_slice(
+            &to_bytes(threads_res.into_body(), AUTH_JSON_LIMIT)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(threads_json.len(), 1);
+        assert_eq!(threads_json[0].peer_did, "did:atlantis:bob");
     }
 
     #[tokio::test]
