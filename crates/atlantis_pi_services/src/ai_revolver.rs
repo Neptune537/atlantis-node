@@ -253,8 +253,7 @@ impl LocalNodePool {
 
         let cpu_id = non_empty_env("KUROSHIO_LOCAL_NODE_ID")
             .unwrap_or_else(|| "workstation_cpu".to_string());
-        let cpu_tier =
-            non_empty_env("KUROSHIO_LOCAL_TIER").unwrap_or_else(|| "cpu".to_string());
+        let cpu_tier = non_empty_env("KUROSHIO_LOCAL_TIER").unwrap_or_else(|| "cpu".to_string());
         let cpu_url = non_empty_env("KUROSHIO_LOCAL_MODEL_URL")
             .unwrap_or_else(|| "http://127.0.0.1:1235/v1/chat/completions".to_string());
         let cpu_conc = parse_concurrency_env("KUROSHIO_CPU_MAX_CONCURRENCY", 1);
@@ -762,7 +761,15 @@ fn classify_revolver_tier(
         "synthesize",
     ];
     let has_complex = complex_markers.iter().any(|m| lower.contains(m));
-    let light_markers = ["status", "ping", "health", "heartbeat", "confirm", "brief", "quick"];
+    let light_markers = [
+        "status",
+        "ping",
+        "health",
+        "heartbeat",
+        "confirm",
+        "brief",
+        "quick",
+    ];
     if !has_complex
         && trimmed.len() < 140
         && (trimmed.len() < 64 || light_markers.iter().any(|m| lower.contains(m)))
@@ -843,14 +850,23 @@ async fn get_models() -> Json<Value> {
         ("grok-4.7".to_string(), "xai"),
         ("grok-4.3".to_string(), "xai"),
         (nvidia_model, "nvidia"),
-        ("nvidia/nemotron-3.5-super-vl-120b-a12b".to_string(), "nvidia"),
+        (
+            "nvidia/nemotron-3.5-super-vl-120b-a12b".to_string(),
+            "nvidia",
+        ),
         (hf_model, "huggingface"),
-        ("Qwen/Qwen3-Coder-30B-A3B-Instruct:cheapest".to_string(), "huggingface"),
+        (
+            "Qwen/Qwen3-Coder-30B-A3B-Instruct:cheapest".to_string(),
+            "huggingface",
+        ),
         ("revolver-auto".to_string(), "kuroshio-revolver"),
         ("tier:local".to_string(), "kuroshio-tier-local"),
         ("tier:free".to_string(), "kuroshio-tier-free"),
         ("tier:paid".to_string(), "kuroshio-tier-paid"),
-        ("kuroshio-cluster-local".to_string(), "kuroshio-local-cluster"),
+        (
+            "kuroshio-cluster-local".to_string(),
+            "kuroshio-local-cluster",
+        ),
         ("kuroshio-gpu".to_string(), "kuroshio-vulkan-gpu"),
         ("kuroshio-local".to_string(), "kuroshio-rust-local"),
         ("kuroshio-edge".to_string(), "kuroshio-lan-edge"),
@@ -875,6 +891,22 @@ async fn get_models() -> Json<Value> {
         ("VisionPsy2-850M".to_string(), "vault-vlm-gguf"),
         ("velvetvoice".to_string(), "vault-tts"),
         ("VelvetVoice".to_string(), "vault-tts"),
+        ("qwen25_coder".to_string(), "vault-chat-ondemand"),
+        ("qwen2.5-coder-1.5b".to_string(), "vault-chat-ondemand"),
+        ("Qwen2.5-Coder-1.5B".to_string(), "vault-chat-ondemand"),
+        ("kokoro".to_string(), "vault-tts"),
+        ("kokoro-82m-tts".to_string(), "vault-tts"),
+        ("Kokoro-82M-TTS".to_string(), "vault-tts"),
+        ("edgerock_4b".to_string(), "vault-vlm-gguf"),
+        ("EdgeRock-4B".to_string(), "vault-vlm-gguf"),
+        ("minicpm_v26".to_string(), "vault-vlm-gguf"),
+        ("MiniCPM-V-2.6".to_string(), "vault-vlm-gguf"),
+        ("qwen25_vl_3b".to_string(), "vault-vlm-gguf"),
+        ("Qwen2.5-VL-3B".to_string(), "vault-vlm-gguf"),
+        ("haru_4b_speech".to_string(), "vault-speech-gguf"),
+        ("Haru-4B-Speech".to_string(), "vault-speech-gguf"),
+        ("lfm3_omni_2b".to_string(), "vault-omni-gguf"),
+        ("LFM3-Omni-2B".to_string(), "vault-omni-gguf"),
     ]);
 
     let mut seen = std::collections::HashSet::new();
@@ -893,6 +925,9 @@ async fn get_models() -> Json<Value> {
                 "vault-vlm-pending" => "vlm_grounding_pending",
                 "vault-vlm-gguf" => "vlm_edge_gguf",
                 "vault-tts" => "tts",
+                "vault-chat-ondemand" => "chat_ondemand_gguf",
+                "vault-speech-gguf" => "speech_gguf",
+                "vault-omni-gguf" => "omni_gguf",
                 _ => "chat",
             };
             data.push(json!({
@@ -1005,9 +1040,7 @@ async fn get_via_curl_timeout(
         cmd.arg("-H").arg(format!("{}: {}", k, v));
     }
 
-    cmd.arg(url)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.arg(url).stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let output = cmd
         .output()
@@ -1522,6 +1555,13 @@ fn bind_model_vault_path_envs() {
         ("MOLMO3_4B_PATH", "Molmo3-4B"),
         ("VISIONPSY2_PATH", "VisionPsy2-850M-GGUF"),
         ("VELVETVOICE_PATH", "VelvetVoice"),
+        ("QWEN25_CODER_PATH", "Qwen2.5-Coder-1.5B-GGUF"),
+        ("KOKORO_TTS_PATH", "Kokoro-82M-TTS-GGUF"),
+        ("EDGEROCK_4B_PATH", "EdgeRock-4B-GGUF"),
+        ("MINICPM_V26_PATH", "MiniCPM-V-2.6-GGUF"),
+        ("QWEN25_VL_3B_PATH", "Qwen2.5-VL-3B-Instruct-GGUF"),
+        ("HARU_4B_SPEECH_PATH", "Haru-4B-Speech-GGUF"),
+        ("LFM3_OMNI_2B_PATH", "LFM3-Omni-2B-GGUF"),
     ];
     for (env_name, rel) in bindings {
         if non_empty_env(env_name).is_some() {
@@ -1542,6 +1582,13 @@ fn bind_model_vault_path_envs() {
                 path.join("tts_backbone/velvet_small.pt").is_file()
                     || path.join("tts_backbone/velvet_mini.pt").is_file()
                     || vault_dir_has_weight_files(&path, true)
+            } else if env_name == "QWEN25_CODER_PATH" {
+                path.join("Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf")
+                    .is_file()
+                    || vault_dir_has_weight_files(&path, true)
+            } else if env_name == "KOKORO_TTS_PATH" {
+                path.join("kokoro-82m-q8_0.gguf").is_file()
+                    || vault_dir_has_weight_files(&path, true)
             } else {
                 vault_dir_has_weight_files(&path, true)
             }
@@ -1550,11 +1597,7 @@ fn bind_model_vault_path_envs() {
         };
         if ready {
             std::env::set_var(env_name, path.to_string_lossy().as_ref());
-            info!(
-                "[AI Revolver] Bound {} => {}",
-                env_name,
-                path.display()
-            );
+            info!("[AI Revolver] Bound {} => {}", env_name, path.display());
         }
     }
 }
@@ -1567,6 +1610,42 @@ fn minimax_m4_chat_completions_url(base: &str) -> String {
         format!("{b}/chat/completions")
     } else {
         format!("{b}/v1/chat/completions")
+    }
+}
+
+fn default_coder_runtime_url() -> String {
+    non_empty_env("KUROSHIO_CODER_MODEL_URL")
+        .unwrap_or_else(|| "http://127.0.0.1:1236/v1/chat/completions".to_string())
+}
+
+fn is_ondemand_coder_model(req_model: &str) -> bool {
+    matches!(
+        req_model,
+        "qwen25_coder"
+            | "qwen2.5-coder-1.5b"
+            | "Qwen2.5-Coder-1.5B"
+            | "Qwen2.5-Coder-1.5B-Instruct"
+    )
+}
+
+async fn invoke_ondemand_coder(
+    payload: &ChatCompletionRequest,
+) -> Result<(String, String), (u16, String)> {
+    let path = non_empty_env("QWEN25_CODER_PATH").ok_or((
+        503,
+        "qwen25_coder: vault GGUF not bound (expected data/model-vault/Qwen2.5-Coder-1.5B-GGUF). :1235 stays on Qwen2.5-1.5B Instruct.".to_string(),
+    ))?;
+    let endpoint = default_coder_runtime_url();
+    let model = non_empty_env("KUROSHIO_CODER_MODEL_NAME")
+        .unwrap_or_else(|| "Qwen2.5-Coder-1.5B-Instruct".to_string());
+    match invoke_openai_compatible(&endpoint, "local", &model, payload, 2048, 0.2, 90).await {
+        Ok(ok) => Ok(ok),
+        Err((code, msg)) => Err((
+            if code == 0 { 503 } else { code },
+            format!(
+                "qwen25_coder on-demand runtime unavailable at {endpoint} (vault={path}). Start optional unit kuroshio-model-coder.service on :1236; do not displace :1235 Instruct. Upstream: {msg}"
+            ),
+        )),
     }
 }
 
@@ -1585,8 +1664,10 @@ async fn try_invoke_chamber(
         };
         let endpoint = minimax_m4_chat_completions_url(&base);
         let model = non_empty_env("MINIMAX_M4_MODEL").unwrap_or_else(|| chamber.model_name.clone());
-        return invoke_openai_compatible(&endpoint, "local", &model, payload, 2048, 0.7, 120)
-            .await;
+        return invoke_openai_compatible(&endpoint, "local", &model, payload, 2048, 0.7, 120).await;
+    }
+    if chamber.slot_id == "qwen25_coder" {
+        return invoke_ondemand_coder(payload).await;
     }
     if is_media_only_chamber(&chamber.slot_id) {
         return Err((
@@ -1639,8 +1720,8 @@ async fn try_invoke_chamber(
     if chamber.slot_id == "ollama_local" {
         let ollama_url =
             std::env::var("OLLAMA_URL").unwrap_or_else(|_| chamber.endpoint_url.clone());
-        let ollama_model = non_empty_env("OLLAMA_MODEL")
-            .unwrap_or_else(|| chamber.model_name.clone());
+        let ollama_model =
+            non_empty_env("OLLAMA_MODEL").unwrap_or_else(|| chamber.model_name.clone());
         let keep_alive = non_empty_env("OLLAMA_KEEP_ALIVE").unwrap_or_else(|| "10m".to_string());
         let ollama_body = json!({
             "model": ollama_model,
@@ -1667,7 +1748,9 @@ async fn try_invoke_chamber(
 
     if chamber.slot_id == "cloudflare_llama" {
         let token = api_key.ok_or((0, "CLOUDFLARE_API_TOKEN not set".to_string()))?;
-        let account_id = resolve_key("CLOUDFLARE_ACCOUNT_ID").await.unwrap_or_default();
+        let account_id = resolve_key("CLOUDFLARE_ACCOUNT_ID")
+            .await
+            .unwrap_or_default();
         if account_id.trim().is_empty() {
             return Err((0, "CLOUDFLARE_ACCOUNT_ID not set".to_string()));
         }
@@ -1778,7 +1861,9 @@ async fn invoke_local_node(
                 {
                     return Ok(text);
                 }
-                return Err("Local Rust runtime response missing choices[0].message.content".to_string());
+                return Err(
+                    "Local Rust runtime response missing choices[0].message.content".to_string(),
+                );
             }
             Err(format!("status={code}: {resp_body}"))
         }
@@ -1794,10 +1879,18 @@ async fn invoke_local_node(
                 "X-Kuroshio-Local-Hop",
                 local_hop.saturating_add(1).to_string(),
             )];
-            let timeout_secs = if node.kind == LocalNodeKind::LanGpu { 45 } else { 30 };
-            let (code, resp_body) =
-                post_via_curl_timeout(&node.endpoint_url, &headers, &body.to_string(), timeout_secs)
-                    .await?;
+            let timeout_secs = if node.kind == LocalNodeKind::LanGpu {
+                45
+            } else {
+                30
+            };
+            let (code, resp_body) = post_via_curl_timeout(
+                &node.endpoint_url,
+                &headers,
+                &body.to_string(),
+                timeout_secs,
+            )
+            .await?;
             if code == 200 {
                 let v: Value = serde_json::from_str(&resp_body)
                     .map_err(|e| format!("Invalid LAN peer JSON: {e}"))?;
@@ -1885,7 +1978,8 @@ async fn dispatch_local_tier(
                     _ => format!("kuroshio_local_{}", node.id),
                 };
 
-                record_tier_usage(state, RevolverTier::Local, req_model, &chamber_used, false).await;
+                record_tier_usage(state, RevolverTier::Local, req_model, &chamber_used, false)
+                    .await;
                 return ChatCompletionResponse {
                     id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
                     object: "chat.completion".to_string(),
@@ -2019,12 +2113,7 @@ async fn try_paid_tier_chambers(
             match invoke_xai_responses("grok-4.7", payload).await {
                 Ok((text, usage)) => {
                     record_xai_usage(state, usage.as_ref()).await;
-                    return Some((
-                        text,
-                        "grok-4.7".to_string(),
-                        "xai_paid".to_string(),
-                        usage,
-                    ));
+                    return Some((text, "grok-4.7".to_string(), "xai_paid".to_string(), usage));
                 }
                 Err((code, msg)) => {
                     let cd = match code {
@@ -2164,12 +2253,73 @@ async fn resolve_non_streaming(
         return dispatch_local_tier(state, req_model, payload, local_hop).await;
     }
 
+    // Explicit on-demand Coder GGUF — never routes through :1235 Instruct.
+    if is_ondemand_coder_model(req_model) {
+        match invoke_ondemand_coder(payload).await {
+            Ok((text, used_model)) => {
+                record_tier_usage(
+                    state,
+                    RevolverTier::Local,
+                    &used_model,
+                    "qwen25_coder",
+                    false,
+                )
+                .await;
+                return ChatCompletionResponse {
+                    id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+                    object: "chat.completion".to_string(),
+                    model: used_model,
+                    chamber_used: "qwen25_coder".to_string(),
+                    tier_used: Some("local".to_string()),
+                    usage: None,
+                    choices: vec![ChatCompletionChoice {
+                        index: 0,
+                        message: ChatMessageResp {
+                            role: "assistant".to_string(),
+                            content: text,
+                        },
+                        finish_reason: "stop".to_string(),
+                    }],
+                };
+            }
+            Err((code, msg)) => {
+                warn!(
+                    "[AI Revolver] On-demand coder failed (status={}): {}",
+                    code, msg
+                );
+                return ChatCompletionResponse {
+                    id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+                    object: "chat.completion".to_string(),
+                    model: req_model.to_string(),
+                    chamber_used: "qwen25_coder_unavailable".to_string(),
+                    tier_used: Some("fallback".to_string()),
+                    usage: None,
+                    choices: vec![ChatCompletionChoice {
+                        index: 0,
+                        message: ChatMessageResp {
+                            role: "assistant".to_string(),
+                            content: msg,
+                        },
+                        finish_reason: "stop".to_string(),
+                    }],
+                };
+            }
+        }
+    }
+
     // Direct Gemini 4 Interactions API v1 routing when requested
     if req_model.starts_with("gemini-") {
         let norm_model = normalize_gemini_model(req_model);
         match invoke_gemini_interactions(&norm_model, payload).await {
             Ok((text, used_model)) => {
-                record_tier_usage(state, RevolverTier::Free, &used_model, "gemini_interactions_v1", false).await;
+                record_tier_usage(
+                    state,
+                    RevolverTier::Free,
+                    &used_model,
+                    "gemini_interactions_v1",
+                    false,
+                )
+                .await;
                 return ChatCompletionResponse {
                     id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
                     object: "chat.completion".to_string(),
@@ -2204,7 +2354,8 @@ async fn resolve_non_streaming(
     {
         match invoke_openai_direct(req_model, payload).await {
             Ok(text) => {
-                record_tier_usage(state, RevolverTier::Paid, req_model, "openai_direct", false).await;
+                record_tier_usage(state, RevolverTier::Paid, req_model, "openai_direct", false)
+                    .await;
                 return ChatCompletionResponse {
                     id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
                     object: "chat.completion".to_string(),
@@ -2237,7 +2388,14 @@ async fn resolve_non_streaming(
         match invoke_xai_responses(req_model, payload).await {
             Ok((text, usage)) => {
                 record_xai_usage(state, usage.as_ref()).await;
-                record_tier_usage(state, RevolverTier::Paid, req_model, "xai_responses_v1", false).await;
+                record_tier_usage(
+                    state,
+                    RevolverTier::Paid,
+                    req_model,
+                    "xai_responses_v1",
+                    false,
+                )
+                .await;
                 return ChatCompletionResponse {
                     id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
                     object: "chat.completion".to_string(),
@@ -2295,7 +2453,14 @@ async fn resolve_non_streaming(
             .await
             {
                 Ok((text, used_model)) => {
-                    record_tier_usage(state, RevolverTier::Free, &used_model, "nvidia_nim_direct", false).await;
+                    record_tier_usage(
+                        state,
+                        RevolverTier::Free,
+                        &used_model,
+                        "nvidia_nim_direct",
+                        false,
+                    )
+                    .await;
                     return ChatCompletionResponse {
                         id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
                         object: "chat.completion".to_string(),
@@ -2343,7 +2508,14 @@ async fn resolve_non_streaming(
             .await
             {
                 Ok((text, used_model)) => {
-                    record_tier_usage(state, RevolverTier::Free, &used_model, "hf_router_direct", false).await;
+                    record_tier_usage(
+                        state,
+                        RevolverTier::Free,
+                        &used_model,
+                        "hf_router_direct",
+                        false,
+                    )
+                    .await;
                     return ChatCompletionResponse {
                         id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
                         object: "chat.completion".to_string(),
@@ -2397,7 +2569,8 @@ async fn resolve_non_streaming(
                 if let Some((text, used_model, chamber, usage)) =
                     try_paid_tier_chambers(state, payload, now).await
                 {
-                    record_tier_usage(state, RevolverTier::Paid, &used_model, &chamber, false).await;
+                    record_tier_usage(state, RevolverTier::Paid, &used_model, &chamber, false)
+                        .await;
                     return ChatCompletionResponse {
                         id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
                         object: "chat.completion".to_string(),
@@ -2718,8 +2891,14 @@ async fn post_chat_completion(
         };
         match try_invoke_chamber(&chamber, &payload).await {
             Ok((text, used_model)) => {
-                record_tier_usage(state.as_ref(), RevolverTier::Local, &used_model, "minimax_m4", false)
-                    .await;
+                record_tier_usage(
+                    state.as_ref(),
+                    RevolverTier::Local,
+                    &used_model,
+                    "minimax_m4",
+                    false,
+                )
+                .await;
                 return (
                     StatusCode::OK,
                     Json(ChatCompletionResponse {
@@ -2868,9 +3047,9 @@ async fn get_media_chambers(State(state): State<Arc<GatewayState>>) -> Json<Valu
             let mut probe = c.clone();
             let available = probe.is_available(now);
             let endpoint = match c.slot_id.as_str() {
-                "comfyui" | "minimax_h3" | "minimax_h3_image" => comfy_url
-                    .clone()
-                    .unwrap_or_else(|| c.endpoint_url.clone()),
+                "comfyui" | "minimax_h3" | "minimax_h3_image" => {
+                    comfy_url.clone().unwrap_or_else(|| c.endpoint_url.clone())
+                }
                 _ => c.endpoint_url.clone(),
             };
             let gate = c.api_key_env_var.clone().unwrap_or_default();
@@ -2979,7 +3158,11 @@ async fn post_image_generation(
     let dry_run = req.dry_run.unwrap_or(true);
     let (chamber_snap, status) = {
         let rev = state.revolver.lock().await;
-        match rev.chambers.iter().find(|c| c.slot_id == "minimax_h3_image") {
+        match rev
+            .chambers
+            .iter()
+            .find(|c| c.slot_id == "minimax_h3_image")
+        {
             Some(c) => (c.clone(), c.status),
             None => {
                 return (
@@ -3166,7 +3349,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    if let Some(m4) = revolver.chambers.iter_mut().find(|c| c.slot_id == "minimax_m4") {
+    if let Some(m4) = revolver
+        .chambers
+        .iter_mut()
+        .find(|c| c.slot_id == "minimax_m4")
+    {
         if let Some(url) = non_empty_env("MINIMAX_M4_LOCAL_URL") {
             m4.endpoint_url = url.trim_end_matches('/').to_string();
         }
@@ -3181,10 +3368,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("molmo3_4b", "MOLMO3_4B_PATH"),
         ("visionpsy2", "VISIONPSY2_PATH"),
         ("velvetvoice", "VELVETVOICE_PATH"),
+        ("qwen25_coder", "QWEN25_CODER_PATH"),
+        ("kokoro", "KOKORO_TTS_PATH"),
+        ("edgerock_4b", "EDGEROCK_4B_PATH"),
+        ("minicpm_v26", "MINICPM_V26_PATH"),
+        ("qwen25_vl_3b", "QWEN25_VL_3B_PATH"),
+        ("haru_4b_speech", "HARU_4B_SPEECH_PATH"),
+        ("lfm3_omni_2b", "LFM3_OMNI_2B_PATH"),
     ] {
         if let Some(c) = revolver.chambers.iter_mut().find(|c| c.slot_id == slot) {
             if let Some(path) = non_empty_env(env_name) {
-                c.endpoint_url = format!("file://{}", path);
+                if slot == "qwen25_coder" {
+                    // Keep HTTP on-demand endpoint; path gate is separate from :1235 Instruct.
+                    c.endpoint_url = default_coder_runtime_url();
+                } else {
+                    c.endpoint_url = format!("file://{}", path);
+                }
             }
         }
     }
@@ -3423,7 +3622,10 @@ mod tests {
             .into_iter()
             .map(|i| pool.nodes[i].id.as_str())
             .collect();
-        assert_eq!(order, vec!["workstation_cpu", "workstation_gpu", "screen_pi_edge"]);
+        assert_eq!(
+            order,
+            vec!["workstation_cpu", "workstation_gpu", "screen_pi_edge"]
+        );
 
         // CPU saturated -> spills over to GPU and Edge before saturated CPU
         pool.nodes[1].in_flight.store(1, Ordering::Release);
@@ -3439,7 +3641,9 @@ mod tests {
 
         // CPU cooled down -> excluded in favor of GPU and Edge
         pool.nodes[1].in_flight.store(0, Ordering::Release);
-        pool.nodes[1].cooldown_until_epoch.store(now + 30, Ordering::Release);
+        pool.nodes[1]
+            .cooldown_until_epoch
+            .store(now + 30, Ordering::Release);
         let cooled_order: Vec<&str> =
             select_local_candidates(&pool, "kuroshio-local", 50, 64, 0, now)
                 .into_iter()
@@ -3459,7 +3663,10 @@ mod tests {
                 .into_iter()
                 .map(|i| pool.nodes[i].id.as_str())
                 .collect();
-        assert_eq!(light, vec!["screen_pi_edge", "workstation_gpu", "workstation_cpu"]);
+        assert_eq!(
+            light,
+            vec!["screen_pi_edge", "workstation_gpu", "workstation_cpu"]
+        );
 
         // Heavy prompt -> gpu first, then cpu, then edge
         let heavy: Vec<&str> =
@@ -3467,7 +3674,10 @@ mod tests {
                 .into_iter()
                 .map(|i| pool.nodes[i].id.as_str())
                 .collect();
-        assert_eq!(heavy, vec!["workstation_gpu", "workstation_cpu", "screen_pi_edge"]);
+        assert_eq!(
+            heavy,
+            vec!["workstation_gpu", "workstation_cpu", "screen_pi_edge"]
+        );
 
         // Heavy prompt with GPU at max concurrency -> spills to cpu, then edge, then saturated gpu
         pool.nodes[0].in_flight.store(2, Ordering::Release);
@@ -3476,7 +3686,10 @@ mod tests {
                 .into_iter()
                 .map(|i| pool.nodes[i].id.as_str())
                 .collect();
-        assert_eq!(spill, vec!["workstation_cpu", "screen_pi_edge", "workstation_gpu"]);
+        assert_eq!(
+            spill,
+            vec!["workstation_cpu", "screen_pi_edge", "workstation_gpu"]
+        );
     }
 
     #[test]
@@ -3630,6 +3843,20 @@ mod tests {
     }
 
     #[test]
+    fn test_ondemand_coder_model_aliases() {
+        assert!(is_ondemand_coder_model("qwen25_coder"));
+        assert!(is_ondemand_coder_model("qwen2.5-coder-1.5b"));
+        assert!(is_ondemand_coder_model("Qwen2.5-Coder-1.5B"));
+        assert!(!is_ondemand_coder_model("kuroshio-local"));
+        assert!(!is_ondemand_coder_model("qwen2.5:1.5b"));
+        let url = default_coder_runtime_url();
+        assert!(
+            url.contains("1236"),
+            "coder runtime must not use Instruct :1235"
+        );
+    }
+
+    #[test]
     fn test_sync_chamber_config_marks_missing_keys_unconfigured() {
         let mut revolver = AiModelRevolver::default();
         let mut vault = serde_json::Map::new();
@@ -3647,13 +3874,28 @@ mod tests {
                 .unwrap()
         };
 
-        assert_eq!(status_of("groq_llama70b"), (ChamberStatus::Unconfigured, false));
-        assert_eq!(status_of("openrouter_deepseek_r1"), (ChamberStatus::Unconfigured, false));
-        assert_eq!(status_of("openrouter_llama33"), (ChamberStatus::Unconfigured, false));
-        assert_eq!(status_of("nvidia_nim"), (ChamberStatus::Unconfigured, false));
+        assert_eq!(
+            status_of("groq_llama70b"),
+            (ChamberStatus::Unconfigured, false)
+        );
+        assert_eq!(
+            status_of("openrouter_deepseek_r1"),
+            (ChamberStatus::Unconfigured, false)
+        );
+        assert_eq!(
+            status_of("openrouter_llama33"),
+            (ChamberStatus::Unconfigured, false)
+        );
+        assert_eq!(
+            status_of("nvidia_nim"),
+            (ChamberStatus::Unconfigured, false)
+        );
         assert_eq!(status_of("hf_router"), (ChamberStatus::Unconfigured, false));
         // Cloudflare requires both token AND account ID
-        assert_eq!(status_of("cloudflare_llama"), (ChamberStatus::Unconfigured, false));
+        assert_eq!(
+            status_of("cloudflare_llama"),
+            (ChamberStatus::Unconfigured, false)
+        );
         assert_eq!(status_of("ollama_local"), (ChamberStatus::Ready, true));
         assert_eq!(status_of("gemini_free_tier"), (ChamberStatus::Ready, true));
 

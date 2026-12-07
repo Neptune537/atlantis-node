@@ -1,0 +1,22 @@
+[Unit]
+Description=Kuroshio on-demand Qwen2.5-Coder-1.5B runtime (:1236)
+Documentation=file:///home/zero/projects/Kuroshio%20Gyre/data/model-vault/Qwen2.5-Coder-1.5B-GGUF/manifest.json
+After=network.target
+# Optional: do not enable by default. :1235 remains Qwen2.5-1.5B Instruct via kuroshio-model-runtime.service.
+
+[Service]
+Type=simple
+ExecStart=/home/zero/.local/bin/mistralrs serve -f "/home/zero/projects/Kuroshio Gyre/data/model-vault/Qwen2.5-Coder-1.5B-GGUF/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf" --host 127.0.0.1 --port 1236 --no-ui --cpu --max-model-len 2048 --max-seqs 1 --prefix-cache-n 2 --token-source none
+Restart=on-failure
+RestartSec=5s
+Nice=10
+CPUQuota=200%
+MemoryHigh=2500M
+MemoryMax=3500M
+Environment=RAYON_NUM_THREADS=4
+Environment=OMP_NUM_THREADS=4
+Environment=MALLOC_ARENA_MAX=2
+Environment=KUROSHIO_CODER_MODEL_URL=http://127.0.0.1:1236/v1/chat/completions
+
+[Install]
+WantedBy=default.target
