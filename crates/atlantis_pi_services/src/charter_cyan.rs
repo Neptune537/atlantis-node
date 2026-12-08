@@ -5,7 +5,9 @@
 //!   with Coinbase spot fallback using `tokio::process::Command("curl")` (zero OpenSSL).
 //! - Computes rolling RSI-14, 24h VWAP delta, short/long SMA trend, and conviction score.
 //! - Enforces `TradeDecisionAudit` risk guardrails (<= 1.5% fee ratio, >= 6.0 conviction).
-//! - Runs strictly in `dry_run: true` (`execution_mode: "paper"`, `real_value_locked: true`).
+//! - Applies `StrategyRiskConfig` (env-tunable): wider stop, stop-flatten, smaller size,
+//!   longer cooldown, and fee-vs-stop edge filter to avoid drip-fee churn.
+//! - Defaults to `dry_run: true` (`execution_mode: "paper"`, `real_value_locked: true`).
 //! - Persists durable paper portfolio state atomically to `CHARTER_STATE_PATH`.
 
 use atlantis_pi_services::trade_audit_agent::{AgentVerdict, TradeDecisionAudit};
@@ -31,11 +33,116 @@ const DEFAULT_BIND: &str = "127.0.0.1:8787";
 const DEFAULT_STATE_PATH: &str = "/home/zero/projects/Kuroshio Gyre/data/charter_cyan_state.json";
 const MAX_TICKS_PER_PAIR: usize = 240;
 const MAX_TRADES_HISTORY: usize = 100;
-const AUTO_TRADE_COOLDOWN_SECS: u64 = 300;
 const MIN_ORDER_SOL: f64 = 0.25;
 const MAX_SPREAD_BPS: f64 = 35.0;
 const INITIAL_USDC: f64 = 10_000.0;
 const INITIAL_SOL: f64 = 25.0;
+
+/// Paper/live risk knobs for `strat_cyan_momentum_alpha`.
+/// Tunable via `CYAN_*` / `KUROSHIO_TRADER_*` env without rewriting signal logic.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StrategyRiskConfig {
+    pub auto_trade_cooldown_secs: u64,
+    pub stop_loss_pct: f64,
+    pub take_profit_pct: f64,
+    pub buy_usdc_frac: f64,
+    pub buy_max_sol: f64,
+    pub sell_frac: f64,
+    /// On stop-loss, flatten this fraction of SOL (1.0 = full exit; prevents drip-fee churn).
+    pub sell_frac_on_stop: f64,
+    pub buy_rsi_max: f64,
+    pub buy_vwap_delta_max: f64,
+    pub sell_rsi_min: f64,
+    pub sell_vwap_delta_min: f64,
+    /// Reject entries when estimated one-way fee bps exceed this share of stop distance.
+    pub max_fee_share_of_stop: f64,
+}
+
+impl Default for StrategyRiskConfig {
+    fn default() -> Self {
+        Self {
+            // Prior live bleed used 300s cooldown + 2.5% stop drip-sells + 10%/5 SOL buys.
+            auto_trade_cooldown_secs: 900,
+            stop_loss_pct: 5.0,
+            take_profit_pct: 6.0,
+            buy_usdc_frac: 0.03,
+            buy_max_sol: 1.0,
+            sell_frac: 0.15,
+            sell_frac_on_stop: 1.0,
+            buy_rsi_max: 32.0,
+            buy_vwap_delta_max: -2.0,
+            sell_rsi_min: 70.0,
+            sell_vwap_delta_min: 2.0,
+            max_fee_share_of_stop: 0.25,
+        }
+    }
+}
+
+impl StrategyRiskConfig {
+    fn from_env() -> Self {
+        let d = Self::default();
+        Self {
+            auto_trade_cooldown_secs: parse_env_u64(
+                &[
+                    "CYAN_AUTO_TRADE_COOLDOWN_SECS",
+                    "KUROSHIO_TRADER_COOLDOWN_SECS",
+                ],
+                d.auto_trade_cooldown_secs,
+            )
+            .clamp(60, 7_200),
+            stop_loss_pct: parse_env_f64(
+                &["CYAN_STOP_LOSS_PCT", "KUROSHIO_TRADER_STOP_LOSS_PCT"],
+                d.stop_loss_pct,
+            )
+            .clamp(1.0, 25.0),
+            take_profit_pct: parse_env_f64(
+                &["CYAN_TAKE_PROFIT_PCT", "KUROSHIO_TRADER_TAKE_PROFIT_PCT"],
+                d.take_profit_pct,
+            )
+            .clamp(1.0, 40.0),
+            buy_usdc_frac: parse_env_f64(
+                &["CYAN_BUY_USDC_FRAC", "KUROSHIO_TRADER_BUY_USDC_FRAC"],
+                d.buy_usdc_frac,
+            )
+            .clamp(0.005, 0.25),
+            buy_max_sol: parse_env_f64(
+                &["CYAN_BUY_MAX_SOL", "KUROSHIO_TRADER_BUY_MAX_SOL"],
+                d.buy_max_sol,
+            )
+            .clamp(0.25, 25.0),
+            sell_frac: parse_env_f64(
+                &["CYAN_SELL_FRAC", "KUROSHIO_TRADER_SELL_FRAC"],
+                d.sell_frac,
+            )
+            .clamp(0.05, 1.0),
+            sell_frac_on_stop: parse_env_f64(
+                &[
+                    "CYAN_SELL_FRAC_ON_STOP",
+                    "KUROSHIO_TRADER_SELL_FRAC_ON_STOP",
+                ],
+                d.sell_frac_on_stop,
+            )
+            .clamp(0.25, 1.0),
+            buy_rsi_max: parse_env_f64(&["CYAN_BUY_RSI_MAX"], d.buy_rsi_max).clamp(10.0, 45.0),
+            buy_vwap_delta_max: parse_env_f64(&["CYAN_BUY_VWAP_DELTA_MAX"], d.buy_vwap_delta_max)
+                .clamp(-10.0, -0.2),
+            sell_rsi_min: parse_env_f64(&["CYAN_SELL_RSI_MIN"], d.sell_rsi_min).clamp(55.0, 90.0),
+            sell_vwap_delta_min: parse_env_f64(
+                &["CYAN_SELL_VWAP_DELTA_MIN"],
+                d.sell_vwap_delta_min,
+            )
+            .clamp(0.2, 10.0),
+            max_fee_share_of_stop: parse_env_f64(
+                &[
+                    "CYAN_MAX_FEE_SHARE_OF_STOP",
+                    "KUROSHIO_TRADER_MAX_FEE_SHARE_OF_STOP",
+                ],
+                d.max_fee_share_of_stop,
+            )
+            .clamp(0.05, 1.0),
+        }
+    }
+}
 
 const VALID_MANAGERS: &[&str] = &[
     "ursula",
@@ -195,6 +302,7 @@ pub struct EngineState {
     pub dry_run: bool,
     pub state_path: PathBuf,
     pub poll_secs: u64,
+    pub risk: StrategyRiskConfig,
     pub geodetic_anchor: GeodeticAnchor,
     pub portfolio: PersistedPortfolioState,
     pub quotes: HashMap<String, MarketQuote>,
@@ -234,6 +342,7 @@ impl EngineState {
             dry_run,
             state_path,
             poll_secs,
+            risk: StrategyRiskConfig::from_env(),
             geodetic_anchor: GeodeticAnchor::default(),
             portfolio,
             quotes: HashMap::new(),
@@ -363,22 +472,26 @@ impl EngineState {
             0.0
         };
 
+        let risk = &self.risk;
         let spread_ok = quote.spread_bps <= MAX_SPREAD_BPS;
-        let buy_trigger = (rsi_14 <= 38.0 || vwap_delta_pct <= -1.2) && spread_ok;
+        let stop_hit = unrealized_pnl_pct <= -risk.stop_loss_pct;
+        let take_profit_hit = unrealized_pnl_pct >= risk.take_profit_pct;
+        let buy_trigger =
+            (rsi_14 <= risk.buy_rsi_max || vwap_delta_pct <= risk.buy_vwap_delta_max) && spread_ok;
         let sell_trigger = self.portfolio.sol_balance >= MIN_ORDER_SOL
-            && (rsi_14 >= 68.0
-                || vwap_delta_pct >= 1.8
-                || unrealized_pnl_pct >= 6.0
-                || unrealized_pnl_pct <= -2.5)
+            && (rsi_14 >= risk.sell_rsi_min
+                || vwap_delta_pct >= risk.sell_vwap_delta_min
+                || take_profit_hit
+                || stop_hit)
             && spread_ok;
 
-        let (proposed_action, conviction_score, signal_reason) = if sell_trigger
-            && (!buy_trigger || unrealized_pnl_pct <= -2.5 || unrealized_pnl_pct >= 6.0)
+        let (mut proposed_action, mut conviction_score, mut signal_reason) = if sell_trigger
+            && (!buy_trigger || stop_hit || take_profit_hit)
         {
             let conv = (6.5
-                + (rsi_14 - 68.0).max(0.0) * 0.08
-                + (vwap_delta_pct - 1.8).max(0.0) * 0.45
-                + if unrealized_pnl_pct >= 6.0 || unrealized_pnl_pct <= -2.5 {
+                + (rsi_14 - risk.sell_rsi_min).max(0.0) * 0.08
+                + (vwap_delta_pct - risk.sell_vwap_delta_min).max(0.0) * 0.45
+                + if take_profit_hit || stop_hit {
                     1.2
                 } else {
                     0.0
@@ -390,9 +503,10 @@ impl EngineState {
             );
             ("Sell".to_string(), conv, reason)
         } else if buy_trigger {
-            let conv =
-                (6.5 + (38.0 - rsi_14).max(0.0) * 0.06 + (-1.2 - vwap_delta_pct).max(0.0) * 0.5)
-                    .clamp(6.5, 8.8);
+            let conv = (6.5
+                + (risk.buy_rsi_max - rsi_14).max(0.0) * 0.06
+                + (risk.buy_vwap_delta_max - vwap_delta_pct).max(0.0) * 0.5)
+                .clamp(6.5, 8.8);
             let reason = format!(
                 "Buy signal: RSI-14={:.2}, VWAP delta={:+.2}%, spread={:.2}bps",
                 rsi_14, vwap_delta_pct, quote.spread_bps
@@ -418,10 +532,19 @@ impl EngineState {
         };
 
         let recommended_size = match proposed_action.as_str() {
-            "Buy" => ((self.portfolio.usdc_balance * 0.10) / quote.last.max(1.0))
-                .min(5.0)
+            "Buy" => ((self.portfolio.usdc_balance * risk.buy_usdc_frac) / quote.last.max(1.0))
+                .min(risk.buy_max_sol)
                 .max(0.0),
-            "Sell" => (self.portfolio.sol_balance * 0.25).min(5.0).max(0.0),
+            "Sell" => {
+                let frac = if stop_hit {
+                    risk.sell_frac_on_stop
+                } else {
+                    risk.sell_frac
+                };
+                (self.portfolio.sol_balance * frac)
+                    .min(self.portfolio.sol_balance)
+                    .max(0.0)
+            }
             _ => 0.0,
         };
         let estimated_fee_sol = if recommended_size > 0.0 {
@@ -430,7 +553,24 @@ impl EngineState {
             0.0
         };
 
-        self.latest_audit = TradeDecisionAudit::review_with_market(
+        // Fee/edge gate: one-way fee must stay a bounded share of stop distance (bps).
+        // Blocks fee-dominated spam when stop is tight relative to the 25bps model fee.
+        if proposed_action != "Hold" && recommended_size > 0.0 && risk.stop_loss_pct > 0.0 {
+            let fee_bps = (estimated_fee_sol / recommended_size.max(1e-9)) * 10_000.0;
+            let stop_bps = risk.stop_loss_pct * 100.0;
+            if fee_bps > stop_bps * risk.max_fee_share_of_stop {
+                proposed_action = "Hold".to_string();
+                conviction_score = conviction_score.min(5.9);
+                signal_reason = format!(
+                    "Hold: fee {:.1}bps exceeds {:.0}% of stop {:.1}bps (edge filter)",
+                    fee_bps,
+                    risk.max_fee_share_of_stop * 100.0,
+                    stop_bps
+                );
+            }
+        }
+
+        let mut audit = TradeDecisionAudit::review_with_market(
             "strat_cyan_momentum_alpha",
             "SOL/USDC",
             round4(quote.last),
@@ -440,6 +580,9 @@ impl EngineState {
             round6(estimated_fee_sol),
             &signal_reason,
         );
+        audit.stop_loss_pct = risk.stop_loss_pct;
+        audit.take_profit_pct = risk.take_profit_pct;
+        self.latest_audit = audit;
 
         self.indicators = IndicatorsSnapshot {
             pair: "SOL/USDC".to_string(),
@@ -492,15 +635,18 @@ impl EngineState {
             };
         }
 
+        let cooldown = self.risk.auto_trade_cooldown_secs;
         if self.portfolio.last_auto_trade_unix > 0
-            && now_unix.saturating_sub(self.portfolio.last_auto_trade_unix)
-                < AUTO_TRADE_COOLDOWN_SECS
+            && now_unix.saturating_sub(self.portfolio.last_auto_trade_unix) < cooldown
         {
             return PaperEvaluationResult {
                 executed: false,
                 audit,
                 trade: None,
-                note: "Signal approved, waiting for 300s auto-trade cooldown.".to_string(),
+                note: format!(
+                    "Signal approved, waiting for {}s auto-trade cooldown.",
+                    cooldown
+                ),
             };
         }
 
@@ -587,10 +733,19 @@ impl EngineState {
             };
         }
 
+        let stop_hit = self.portfolio.avg_entry_price_usd > 0.0
+            && self.portfolio.sol_balance > 0.0
+            && ((price_usd - self.portfolio.avg_entry_price_usd)
+                / self.portfolio.avg_entry_price_usd)
+                * 100.0
+                <= -self.risk.stop_loss_pct;
         let max_allowed_sol = if side_norm == "Buy" {
-            (self.portfolio.usdc_balance * 0.10) / price_usd
+            ((self.portfolio.usdc_balance * self.risk.buy_usdc_frac) / price_usd)
+                .min(self.risk.buy_max_sol)
+        } else if stop_hit {
+            self.portfolio.sol_balance * self.risk.sell_frac_on_stop
         } else {
-            self.portfolio.sol_balance * 0.25
+            self.portfolio.sol_balance * self.risk.sell_frac
         };
         let effective_size = req.size_sol.min(max_allowed_sol);
         let fee_sol = simulate_swap_fee_sol(req.size_sol.min(effective_size.max(req.size_sol)));
@@ -611,7 +766,7 @@ impl EngineState {
             )
         });
 
-        let audit = TradeDecisionAudit::review_with_market(
+        let mut audit = TradeDecisionAudit::review_with_market(
             "strat_cyan_momentum_alpha",
             "SOL/USDC",
             round4(price_usd),
@@ -621,6 +776,8 @@ impl EngineState {
             round6(audit_fee),
             &reason,
         );
+        audit.stop_loss_pct = self.risk.stop_loss_pct;
+        audit.take_profit_pct = self.risk.take_profit_pct;
         self.latest_audit = audit.clone();
 
         if audit.agent_review_verdict != AgentVerdict::ApprovedForExecution {
@@ -1134,6 +1291,7 @@ async fn get_strategy(State(engine): State<SharedEngine>) -> Json<Value> {
         ),
         "pair_symbol": "SOL/USDC",
         "dry_run": guard.dry_run,
+        "risk": guard.risk,
         "confidence_score": round4(guard.indicators.conviction_score * 10.0),
         "expected_win_rate": 0.584,
         "portfolio_rating": rating,
@@ -1337,6 +1495,30 @@ fn parse_env_bool(key: &str, default_val: bool) -> bool {
     }
 }
 
+fn parse_env_f64(keys: &[&str], default_val: f64) -> f64 {
+    for key in keys {
+        if let Ok(val) = std::env::var(key) {
+            if let Ok(parsed) = val.trim().parse::<f64>() {
+                if parsed.is_finite() {
+                    return parsed;
+                }
+            }
+        }
+    }
+    default_val
+}
+
+fn parse_env_u64(keys: &[&str], default_val: u64) -> u64 {
+    for key in keys {
+        if let Ok(val) = std::env::var(key) {
+            if let Ok(parsed) = val.trim().parse::<u64>() {
+                return parsed;
+            }
+        }
+    }
+    default_val
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
@@ -1393,6 +1575,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Perform an initial live feed pull at startup so /health and /api/status are populated right away.
     let _ = refresh_market_and_evaluate(&engine, true, true).await;
 
+    {
+        let guard = engine.read().await;
+        info!(
+            "{} [service={}] (dry_run={}) risk={{cooldown_s={}, stop={:.1}%, tp={:.1}%, buy_frac={:.3}, buy_max_sol={:.2}, sell_frac={:.2}, sell_on_stop={:.2}, fee_share_of_stop={:.2}}} listening on http://{}",
+            display_name,
+            service_name,
+            dry_run,
+            guard.risk.auto_trade_cooldown_secs,
+            guard.risk.stop_loss_pct,
+            guard.risk.take_profit_pct,
+            guard.risk.buy_usdc_frac,
+            guard.risk.buy_max_sol,
+            guard.risk.sell_frac,
+            guard.risk.sell_frac_on_stop,
+            guard.risk.max_fee_share_of_stop,
+            bind_addr
+        );
+    }
+
     let bg_engine = Arc::clone(&engine);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(poll_secs));
@@ -1415,11 +1616,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/paper/reset", post(post_paper_reset))
         .layer(CorsLayer::permissive())
         .with_state(engine);
-
-    info!(
-        "{} [service={}] (dry_run={}) listening on http://{}",
-        display_name, service_name, dry_run, bind_addr
-    );
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     axum::serve(listener, app).await?;
@@ -1545,6 +1741,13 @@ mod tests {
         let latest_quote = engine.quotes.get("SOL/USDC").cloned().unwrap();
         engine.recompute_sol_signal(&latest_quote);
         assert_eq!(engine.indicators.proposed_action, "Sell");
+        // Stop path must flatten (not drip 15–25%) so fee churn cannot repeat every cooldown.
+        assert!(
+            (engine.latest_audit.recommended_size_sol - 25.0).abs() < 1e-6,
+            "stop-loss should flatten full SOL balance, got {}",
+            engine.latest_audit.recommended_size_sol
+        );
+        assert!((engine.latest_audit.stop_loss_pct - engine.risk.stop_loss_pct).abs() < 1e-9);
         let _ = std::fs::remove_file(path);
     }
 
@@ -1560,6 +1763,10 @@ mod tests {
             true,
             30,
         );
+        // Allow the historical 2 SOL fixture size under the tighter default risk caps.
+        engine.risk.buy_max_sol = 5.0;
+        engine.risk.buy_usdc_frac = 0.10;
+        engine.risk.sell_frac = 0.25;
         let initial_quote = MarketQuote {
             pair: "SOL/USDC".into(),
             source: "test".into(),
