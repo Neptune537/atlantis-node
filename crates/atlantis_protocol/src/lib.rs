@@ -156,6 +156,24 @@ pub enum AtlantisAsset {
     Credit,
 }
 
+/// Quality tier for local vs Olympus-remote image-to-3D mesh jobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageTo3dQuality {
+    /// Local TripoSR fast draft (fits 4 GB Intel DG1 / CPU fallback).
+    Draft,
+    /// Local TripoSR higher-resolution grid or SF3D when headroom allows.
+    Standard,
+    /// Multi-view diffusion / hero reconstruction (requires Olympus remote GPU).
+    Hero,
+}
+
+impl Default for ImageTo3dQuality {
+    fn default() -> Self {
+        Self::Draft
+    }
+}
+
 /// Specific category of asynchronous offloaded compute.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ComputeJobType {
@@ -163,6 +181,16 @@ pub enum ComputeJobType {
     DemElevationTiling { resolution: u32, target_lod: u8 },
     /// 3D Gaussian Splatting bounding ellipsoid and convex collision hull synthesis.
     GaussianSplatHullSynthesis { max_convex_hulls: u32 },
+    /// Single-image (or multi-view) 3D `.glb` mesh synthesis via Atlantis/Olympus.
+    ImageTo3dMesh {
+        #[serde(default)]
+        quality: ImageTo3dQuality,
+        max_faces: u32,
+        generate_collider: bool,
+        /// Optional millimeter-quantized WGS84 ECEF anchor coordinate (`x_mm, y_mm, z_mm`).
+        #[serde(default)]
+        anchor_ecef_mm: Option<[i64; 3]>,
+    },
 }
 
 /// Asynchronous Compute Task Envelope dispatched over Kuroshio Sonar / WebTransport.

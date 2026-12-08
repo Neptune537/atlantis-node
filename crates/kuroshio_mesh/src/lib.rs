@@ -18,6 +18,57 @@ pub use transport::{
     RollbackNetcodeMeshBridge, RollbackSnapshot, WebRtcDataChannelPeer,
 };
 
+/// Seed node endpoint for offloading heavy compute and consensus tasks to Olympus.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct OlympusSeedEndpoint {
+    pub node_id: String,
+    pub http_ingress_url: String,
+    pub status: String,
+    pub max_batch_size: usize,
+}
+
+impl Default for OlympusSeedEndpoint {
+    fn default() -> Self {
+        Self {
+            node_id: "olympus-seed-subpolar".to_string(),
+            http_ingress_url: "https://olympus.kuroshio.atlantis.market/api/v1/olympus/offload"
+                .to_string(),
+            status: "ONLINE • SUBPOLAR_APEX".to_string(),
+            max_batch_size: 64,
+        }
+    }
+}
+
+impl OlympusSeedEndpoint {
+    pub fn new(url: &str) -> Self {
+        Self {
+            node_id: "olympus-seed-subpolar".to_string(),
+            http_ingress_url: url.to_string(),
+            status: "ONLINE • SUBPOLAR_APEX".to_string(),
+            max_batch_size: 64,
+        }
+    }
+
+    /// Prepares an offload payload packet destined for the Olympus compute revolver.
+    pub fn create_offload_envelope(
+        &self,
+        sender_did: &str,
+        task_type: &str,
+        payload_bytes: Vec<u8>,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "target_seed": self.node_id,
+            "sender_did": sender_did,
+            "task_type": task_type,
+            "payload_len": payload_bytes.len(),
+            "offload_timestamp": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
