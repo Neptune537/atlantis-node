@@ -18,11 +18,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use image::imageops::FilterType;
 use kuroshio_mesh::OlympusSeedEndpoint;
 use ndarray::Array4;
-use ort::{
-    ep,
-    session::Session,
-    value::TensorRef,
-};
+use ort::{ep, session::Session, value::TensorRef};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -281,7 +277,8 @@ pub fn discover_ort_dylib() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(home) = std::env::var("HOME") {
         candidates.push(PathBuf::from(&home).join(".local/lib/libonnxruntime.so"));
-        candidates.push(PathBuf::from(&home).join(".local/share/onnxruntime/lib/libonnxruntime.so"));
+        candidates
+            .push(PathBuf::from(&home).join(".local/share/onnxruntime/lib/libonnxruntime.so"));
     }
     candidates.push(PathBuf::from("/usr/local/lib/libonnxruntime.so"));
     candidates.push(PathBuf::from("/usr/lib/libonnxruntime.so"));
@@ -381,7 +378,10 @@ impl ImageTo3dService {
         inspect_hardware(&self.config, &drm)
     }
 
-    pub async fn execute(&self, req: ImageTo3dRequest) -> Result<ImageTo3dResponse, ImageTo3dError> {
+    pub async fn execute(
+        &self,
+        req: ImageTo3dRequest,
+    ) -> Result<ImageTo3dResponse, ImageTo3dError> {
         let started = Instant::now();
         let route = match req.route.as_deref() {
             Some(raw) => ImageTo3dRouteMode::parse(raw).ok_or_else(|| {
@@ -399,7 +399,12 @@ impl ImageTo3dService {
                 max_faces,
                 generate_collider,
                 anchor_ecef_mm,
-            } => (*quality, (*max_faces).max(128), *generate_collider, *anchor_ecef_mm),
+            } => (
+                *quality,
+                (*max_faces).max(128),
+                *generate_collider,
+                *anchor_ecef_mm,
+            ),
             other => {
                 return Err(ImageTo3dError::InvalidJob(format!(
                     "Expected ComputeJobType::ImageTo3dMesh, got {:?}",
@@ -515,7 +520,10 @@ impl ImageTo3dService {
         })
     }
 
-    async fn load_input_image_bytes(&self, req: &ImageTo3dRequest) -> Result<Vec<u8>, ImageTo3dError> {
+    async fn load_input_image_bytes(
+        &self,
+        req: &ImageTo3dRequest,
+    ) -> Result<Vec<u8>, ImageTo3dError> {
         if let Some(b64) = &req.image_base64 {
             let trimmed = b64.trim();
             let raw_b64 = trimmed
@@ -529,35 +537,32 @@ impl ImageTo3dService {
 
         let uri = req.job.payload_uri.trim();
         if let Some(rest) = uri.strip_prefix("data:") {
-            let (_, data) = rest
-                .split_once(";base64,")
-                .ok_or_else(|| ImageTo3dError::ImageDecode("data URI must be base64-encoded".into()))?;
-            return BASE64_STANDARD
-                .decode(data)
-                .map_err(|e| ImageTo3dError::ImageDecode(format!("Invalid data URI base64: {}", e)));
+            let (_, data) = rest.split_once(";base64,").ok_or_else(|| {
+                ImageTo3dError::ImageDecode("data URI must be base64-encoded".into())
+            })?;
+            return BASE64_STANDARD.decode(data).map_err(|e| {
+                ImageTo3dError::ImageDecode(format!("Invalid data URI base64: {}", e))
+            });
         }
         if let Some(path) = uri.strip_prefix("file://") {
-            return std::fs::read(path)
-                .map_err(|e| ImageTo3dError::ImageDecode(format!("Failed reading '{}': {}", path, e)));
+            return std::fs::read(path).map_err(|e| {
+                ImageTo3dError::ImageDecode(format!("Failed reading '{}': {}", path, e))
+            });
         }
         if uri.starts_with("http://") || uri.starts_with("https://") {
-            let resp = self
-                .http
-                .get(uri)
-                .send()
-                .await
-                .map_err(|e| ImageTo3dError::ImageDecode(format!("Image fetch failed: {}", e)))?;
+            let resp =
+                self.http.get(uri).send().await.map_err(|e| {
+                    ImageTo3dError::ImageDecode(format!("Image fetch failed: {}", e))
+                })?;
             if !resp.status().is_success() {
                 return Err(ImageTo3dError::ImageDecode(format!(
                     "Image fetch returned HTTP {}",
                     resp.status()
                 )));
             }
-            return resp
-                .bytes()
-                .await
-                .map(|b| b.to_vec())
-                .map_err(|e| ImageTo3dError::ImageDecode(format!("Image body read failed: {}", e)));
+            return resp.bytes().await.map(|b| b.to_vec()).map_err(|e| {
+                ImageTo3dError::ImageDecode(format!("Image body read failed: {}", e))
+            });
         }
 
         Err(ImageTo3dError::ImageDecode(
@@ -566,7 +571,10 @@ impl ImageTo3dService {
         ))
     }
 
-    fn ensure_ort_env(&self, probe: &HardwareProbeSummary) -> Result<&ort::environment::Environment, ImageTo3dError> {
+    fn ensure_ort_env(
+        &self,
+        probe: &HardwareProbeSummary,
+    ) -> Result<&ort::environment::Environment, ImageTo3dError> {
         let res = self.ort_env.get_or_init(|| {
             let dylib = self.config.ort_dylib_path.as_ref().ok_or_else(|| {
                 "libonnxruntime.so not found (set ORT_DYLIB_PATH or install to ~/.local/lib/libonnxruntime.so)".to_string()
@@ -683,7 +691,9 @@ impl ImageTo3dService {
             let q_out = loaded
                 .query
                 .run(ort::inputs![triplane_ref.clone(), coord_ref])
-                .map_err(|e| ImageTo3dError::OrtRuntime(format!("Query inference failed: {}", e)))?;
+                .map_err(|e| {
+                    ImageTo3dError::OrtRuntime(format!("Query inference failed: {}", e))
+                })?;
 
             let density_view = q_out[0]
                 .try_extract_array::<f32>()
@@ -692,9 +702,9 @@ impl ImageTo3dService {
                 .try_extract_array::<f32>()
                 .map_err(|e| ImageTo3dError::OrtRuntime(e.to_string()))?;
 
-            let d_slice = density_view
-                .as_slice()
-                .ok_or_else(|| ImageTo3dError::OrtRuntime("Non-contiguous density output".into()))?;
+            let d_slice = density_view.as_slice().ok_or_else(|| {
+                ImageTo3dError::OrtRuntime("Non-contiguous density output".into())
+            })?;
             let rgb_slice = rgb_view
                 .as_slice()
                 .ok_or_else(|| ImageTo3dError::OrtRuntime("Non-contiguous RGB output".into()))?;
@@ -719,7 +729,10 @@ impl ImageTo3dService {
         artifact_key: &str,
         glb_bytes: &[u8],
     ) -> Result<GatewayPublishReceipt, ImageTo3dError> {
-        let url = format!("{}/api/renders/{}", self.config.gateway_base_url, artifact_key);
+        let url = format!(
+            "{}/api/renders/{}",
+            self.config.gateway_base_url, artifact_key
+        );
         let resp = self
             .http
             .put(&url)
@@ -738,9 +751,9 @@ impl ImageTo3dService {
             )));
         }
 
-        resp.json::<GatewayPublishReceipt>()
-            .await
-            .map_err(|e| ImageTo3dError::GatewayPublish(format!("Invalid gateway receipt JSON: {}", e)))
+        resp.json::<GatewayPublishReceipt>().await.map_err(|e| {
+            ImageTo3dError::GatewayPublish(format!("Invalid gateway receipt JSON: {}", e))
+        })
     }
 
     async fn escalate_to_olympus(
@@ -792,7 +805,9 @@ impl ImageTo3dService {
 
         let glb_bytes = BASE64_STANDARD
             .decode(remote.glb_base64.trim())
-            .map_err(|e| ImageTo3dError::OlympusDispatch(format!("Invalid Olympus glb_base64: {}", e)))?;
+            .map_err(|e| {
+                ImageTo3dError::OlympusDispatch(format!("Invalid Olympus glb_base64: {}", e))
+            })?;
         if glb_bytes.len() < 12 || &glb_bytes[0..4] != b"glTF" {
             return Err(ImageTo3dError::OlympusDispatch(
                 "Olympus returned non-GLB payload".into(),
@@ -1078,7 +1093,10 @@ pub fn extract_isosurface_tetrahedra(
     iso_level: f32,
     max_faces: usize,
 ) -> Result<ExtractedMesh, ImageTo3dError> {
-    if grid_res < 4 || densities.len() != grid_res * grid_res * grid_res || colors.len() != densities.len() {
+    if grid_res < 4
+        || densities.len() != grid_res * grid_res * grid_res
+        || colors.len() != densities.len()
+    {
         return Err(ImageTo3dError::MeshExport(
             "Density/color grid dimensions mismatch".into(),
         ));
@@ -1341,7 +1359,9 @@ fn push_oriented_tri(
 /// with `POSITION`, `NORMAL`, `COLOR_0` (VEC3 RGB), `TEXCOORD_0`, and `UNSIGNED_INT` indices.
 pub fn encode_mesh_to_glb(mesh: &ExtractedMesh) -> Result<Vec<u8>, ImageTo3dError> {
     if mesh.positions.is_empty() || mesh.indices.is_empty() {
-        return Err(ImageTo3dError::MeshExport("Cannot encode empty mesh".into()));
+        return Err(ImageTo3dError::MeshExport(
+            "Cannot encode empty mesh".into(),
+        ));
     }
 
     let mut min_p = [f32::INFINITY; 3];
@@ -1353,9 +1373,8 @@ pub fn encode_mesh_to_glb(mesh: &ExtractedMesh) -> Result<Vec<u8>, ImageTo3dErro
         }
     }
 
-    let mut bin: Vec<u8> = Vec::with_capacity(
-        mesh.positions.len() * (12 + 12 + 12 + 8) + mesh.indices.len() * 4,
-    );
+    let mut bin: Vec<u8> =
+        Vec::with_capacity(mesh.positions.len() * (12 + 12 + 12 + 8) + mesh.indices.len() * 4);
 
     let pos_offset = bin.len();
     for p in &mesh.positions {
@@ -1713,7 +1732,12 @@ mod tests {
         let remote_verts = mock_mesh.positions.len();
         let remote_tris = mock_mesh.indices.len() / 3;
 
-        let olympus_state = (Arc::clone(&captured_envelopes), remote_glb_b64, remote_verts, remote_tris);
+        let olympus_state = (
+            Arc::clone(&captured_envelopes),
+            remote_glb_b64,
+            remote_verts,
+            remote_tris,
+        );
         let mock_olympus = Router::new()
             .route(
                 "/api/v1/olympus/offload",
