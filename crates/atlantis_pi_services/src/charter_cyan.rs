@@ -83,7 +83,10 @@ impl StrategyRiskConfig {
         let d = Self::default();
         Self {
             auto_trade_cooldown_secs: parse_env_u64(
-                &["CYAN_AUTO_TRADE_COOLDOWN_SECS", "KUROSHIO_TRADER_COOLDOWN_SECS"],
+                &[
+                    "CYAN_AUTO_TRADE_COOLDOWN_SECS",
+                    "KUROSHIO_TRADER_COOLDOWN_SECS",
+                ],
                 d.auto_trade_cooldown_secs,
             )
             .clamp(60, 7_200),
@@ -113,7 +116,10 @@ impl StrategyRiskConfig {
             )
             .clamp(0.05, 1.0),
             sell_frac_on_stop: parse_env_f64(
-                &["CYAN_SELL_FRAC_ON_STOP", "KUROSHIO_TRADER_SELL_FRAC_ON_STOP"],
+                &[
+                    "CYAN_SELL_FRAC_ON_STOP",
+                    "KUROSHIO_TRADER_SELL_FRAC_ON_STOP",
+                ],
                 d.sell_frac_on_stop,
             )
             .clamp(0.25, 1.0),
@@ -121,10 +127,16 @@ impl StrategyRiskConfig {
             buy_vwap_delta_max: parse_env_f64(&["CYAN_BUY_VWAP_DELTA_MAX"], d.buy_vwap_delta_max)
                 .clamp(-10.0, -0.2),
             sell_rsi_min: parse_env_f64(&["CYAN_SELL_RSI_MIN"], d.sell_rsi_min).clamp(55.0, 90.0),
-            sell_vwap_delta_min: parse_env_f64(&["CYAN_SELL_VWAP_DELTA_MIN"], d.sell_vwap_delta_min)
-                .clamp(0.2, 10.0),
+            sell_vwap_delta_min: parse_env_f64(
+                &["CYAN_SELL_VWAP_DELTA_MIN"],
+                d.sell_vwap_delta_min,
+            )
+            .clamp(0.2, 10.0),
             max_fee_share_of_stop: parse_env_f64(
-                &["CYAN_MAX_FEE_SHARE_OF_STOP", "KUROSHIO_TRADER_MAX_FEE_SHARE_OF_STOP"],
+                &[
+                    "CYAN_MAX_FEE_SHARE_OF_STOP",
+                    "KUROSHIO_TRADER_MAX_FEE_SHARE_OF_STOP",
+                ],
                 d.max_fee_share_of_stop,
             )
             .clamp(0.05, 1.0),
@@ -464,8 +476,8 @@ impl EngineState {
         let spread_ok = quote.spread_bps <= MAX_SPREAD_BPS;
         let stop_hit = unrealized_pnl_pct <= -risk.stop_loss_pct;
         let take_profit_hit = unrealized_pnl_pct >= risk.take_profit_pct;
-        let buy_trigger = (rsi_14 <= risk.buy_rsi_max || vwap_delta_pct <= risk.buy_vwap_delta_max)
-            && spread_ok;
+        let buy_trigger =
+            (rsi_14 <= risk.buy_rsi_max || vwap_delta_pct <= risk.buy_vwap_delta_max) && spread_ok;
         let sell_trigger = self.portfolio.sol_balance >= MIN_ORDER_SOL
             && (rsi_14 >= risk.sell_rsi_min
                 || vwap_delta_pct >= risk.sell_vwap_delta_min
