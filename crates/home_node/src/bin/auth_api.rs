@@ -462,12 +462,7 @@ async fn fetch_discord_user(access_token: &str) -> Result<DiscordUser, (StatusCo
         .bearer_auth(access_token.trim())
         .send()
         .await
-        .map_err(|_| {
-            (
-                StatusCode::BAD_GATEWAY,
-                "Discord user lookup failed".into(),
-            )
-        })?;
+        .map_err(|_| (StatusCode::BAD_GATEWAY, "Discord user lookup failed".into()))?;
     let status = resp.status();
     let user: DiscordUser = resp.json().await.map_err(|_| {
         (
@@ -476,7 +471,10 @@ async fn fetch_discord_user(access_token: &str) -> Result<DiscordUser, (StatusCo
         )
     })?;
     if !status.is_success() {
-        return Err((StatusCode::UNAUTHORIZED, "Discord access token rejected".into()));
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Discord access token rejected".into(),
+        ));
     }
     home_node::validate_discord_snowflake(&user.id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(user)
@@ -514,12 +512,7 @@ async fn post_discord_link(
                 "Identity store unavailable".into(),
             )
         })?
-        .link_social_credential(
-            &principal,
-            home_node::PROVIDER_DISCORD,
-            &user.id,
-            now,
-        )
+        .link_social_credential(&principal, home_node::PROVIDER_DISCORD, &user.id, now)
         .map_err(|e| (StatusCode::CONFLICT, e))?;
     let profile = state
         .sessions
@@ -555,7 +548,10 @@ async fn get_discord_callback(
         .get("code")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let err = query.get("error").cloned().unwrap_or_else(|| "missing OAuth code".into());
+    let err = query
+        .get("error")
+        .cloned()
+        .unwrap_or_else(|| "missing OAuth code".into());
     let payload = if let Some(code) = code.as_ref() {
         serde_json::json!({"type":"kuroshio-discord-oauth","code":code})
     } else {

@@ -665,10 +665,7 @@ impl SessionStore {
             .map_err(|e| e.to_string())
     }
 
-    pub fn kuroshio_id_profile(
-        &self,
-        principal: &str,
-    ) -> Result<crate::KuroshioIdProfile, String> {
+    pub fn kuroshio_id_profile(&self, principal: &str) -> Result<crate::KuroshioIdProfile, String> {
         Ok(crate::KuroshioIdProfile::from_bindings(
             principal,
             self.social_external_id(principal, crate::PROVIDER_GOOGLE)?,

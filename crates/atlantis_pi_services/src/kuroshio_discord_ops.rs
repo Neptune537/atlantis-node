@@ -88,7 +88,9 @@ fn curl_json(method: &str, path: &str, token: &str, body: Option<&Value>) -> Res
         cmd.args(["--data-binary", &body_owned]);
     }
     cmd.arg(&url);
-    let out = cmd.output().map_err(|e| format!("curl spawn failed: {e}"))?;
+    let out = cmd
+        .output()
+        .map_err(|e| format!("curl spawn failed: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "curl failed: {}",
@@ -152,7 +154,9 @@ fn usage() {
     );
 }
 
-fn parse_args(args: &[String]) -> Result<(String, String, String, Vec<(String, String)>, bool), String> {
+fn parse_args(
+    args: &[String],
+) -> Result<(String, String, String, Vec<(String, String)>, bool), String> {
     let mut channel = String::from("daily-updates");
     let mut title = String::from("Kuroshio status");
     let mut desc = String::new();
@@ -238,7 +242,9 @@ fn main() -> ExitCode {
     // Trading / PnL must never hit public guild channels.
     if trading || target == "DM" {
         let Some(token) = token.as_deref() else {
-            eprintln!("DISCORD_BOT_TOKEN required for Triton DM (no public webhook fallback for trading)");
+            eprintln!(
+                "DISCORD_BOT_TOKEN required for Triton DM (no public webhook fallback for trading)"
+            );
             return ExitCode::FAILURE;
         };
         match open_triton_dm(token, &triton_uid).and_then(|dm| {
@@ -310,8 +316,14 @@ mod tests {
     #[test]
     fn channel_map_covers_team7_free_guild() {
         let map = channel_map();
-        assert_eq!(map.get("daily-updates").copied(), Some("1568300602604396574"));
-        assert_eq!(map.get("operations-logs").copied(), Some("1568300594966298687"));
+        assert_eq!(
+            map.get("daily-updates").copied(),
+            Some("1568300602604396574")
+        );
+        assert_eq!(
+            map.get("operations-logs").copied(),
+            Some("1568300594966298687")
+        );
         assert_eq!(map.get("triton-dm").copied(), Some("DM"));
     }
 
