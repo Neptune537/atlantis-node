@@ -30,7 +30,17 @@ On 2026-11-11, 26 library tests and one API-handler test passed, and four shared
 
 References: [Google token verification](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token), [OWASP session management](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html).
 
-GET /api/auth/me returns the authenticated principal_did and persisted linked_solana_wallet (hex public key). Client UI converts the key to Base58 for Solana RPC display. Website config requires an origin only; HTTPS is required except loopback development. Registered Google origins and reachable HTTPS ingress must match the deployment.
+GET /api/auth/me returns the Kuroshio ID profile: `kuroshio_id` / `principal_did` (Pearl `did:atlantis:…`), optional `google_sub`, optional `discord_snowflake`, and `linked_solana_wallet` (hex). `paid_discord_required` is always false. Client UI converts the wallet key to Base58 for Solana RPC display. Website config requires an origin only; HTTPS is required except loopback development. Registered Google origins and reachable HTTPS ingress must match the deployment.
+
+## Kuroshio ID social anchors (Google + Discord)
+
+Google GIS remains the sole human Office handshake. Discord is a free guild ops link (OAuth `identify` → snowflake), not a second login ritual and not the Atlantis DID.
+
+- `GET /api/auth/discord/config` — free OAuth client metadata (`scope=identify`, `paid_discord_required=false`).
+- `GET /api/auth/discord/callback` — browser landing that posts the OAuth code to the opener.
+- `POST /api/auth/discord/link` — Bearer session required; body `{ "code" }` or `{ "access_token" }` binds Discord snowflake onto the signed-in Kuroshio ID / Pearl principal.
+- Env: `DISCORD_OAUTH_CLIENT_ID`, `DISCORD_OAUTH_CLIENT_SECRET`, `DISCORD_OAUTH_REDIRECT_URI`.
+- Free guild bot alerts/mirrors: `kuroshio_discord_ops` (`DISCORD_BOT_TOKEN`, optional webhook fallback). Never require Nitro/Boosts.
 
 ## Deployed auth-only service
 
