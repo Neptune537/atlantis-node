@@ -80,8 +80,15 @@ pub struct AtlantisPrivacyPool {
 
 impl AtlantisPrivacyPool {
     /// Initializes a new fixed-denomination privacy pool with an empty Merkle tree.
-    pub fn new(asset: AtlantisAsset, denomination: f64, holding_account: Uuid) -> Result<Self, PrivacyPoolError> {
-        if !PERMITTED_DENOMINATIONS.iter().any(|&d| (d - denomination).abs() < 1e-6) {
+    pub fn new(
+        asset: AtlantisAsset,
+        denomination: f64,
+        holding_account: Uuid,
+    ) -> Result<Self, PrivacyPoolError> {
+        if !PERMITTED_DENOMINATIONS
+            .iter()
+            .any(|&d| (d - denomination).abs() < 1e-6)
+        {
             return Err(PrivacyPoolError::InvalidDenomination(denomination));
         }
 
@@ -105,7 +112,11 @@ impl AtlantisPrivacyPool {
 
     /// Deposits a fixed denomination into the pool with a cryptographic commitment.
     /// Returns the leaf index and new Merkle root.
-    pub fn deposit(&mut self, commitment_hash: impl Into<String>, timestamp: u64) -> Result<(usize, String), PrivacyPoolError> {
+    pub fn deposit(
+        &mut self,
+        commitment_hash: impl Into<String>,
+        timestamp: u64,
+    ) -> Result<(usize, String), PrivacyPoolError> {
         let commitment = commitment_hash.into();
 
         if self.leaves.iter().any(|l| l.commitment_hash == commitment) {
@@ -120,7 +131,11 @@ impl AtlantisPrivacyPool {
         });
 
         // Update incremental Merkle root and record in historic valid roots
-        let hashes: Vec<String> = self.leaves.iter().map(|l| l.commitment_hash.clone()).collect();
+        let hashes: Vec<String> = self
+            .leaves
+            .iter()
+            .map(|l| l.commitment_hash.clone())
+            .collect();
         let new_root = Self::compute_merkle_root(&hashes);
         self.known_roots.insert(new_root.clone());
         self.current_merkle_root = new_root.clone();
@@ -136,7 +151,9 @@ impl AtlantisPrivacyPool {
     ) -> Result<f64, PrivacyPoolError> {
         // 1. Invariant: Nullifier must not have been spent
         if self.nullifier_registry.contains(&proof.nullifier_hash) {
-            return Err(PrivacyPoolError::NullifierAlreadySpent(proof.nullifier_hash.clone()));
+            return Err(PrivacyPoolError::NullifierAlreadySpent(
+                proof.nullifier_hash.clone(),
+            ));
         }
 
         // 2. Invariant: Merkle root must belong to the pool's historic valid roots
@@ -145,7 +162,11 @@ impl AtlantisPrivacyPool {
         }
 
         // 3. Invariant: Verify cryptographic zk-SNARK validity
-        if !Self::verify_zk_snark_proof(&proof.zk_proof_data, &proof.merkle_root, &proof.nullifier_hash) {
+        if !Self::verify_zk_snark_proof(
+            &proof.zk_proof_data,
+            &proof.merkle_root,
+            &proof.nullifier_hash,
+        ) {
             return Err(PrivacyPoolError::InvalidProofOrRootMismatch);
         }
 
@@ -170,7 +191,11 @@ impl AtlantisPrivacyPool {
     }
 
     /// Fail closed: a nonempty string is not a zero-knowledge proof.
-    pub fn verify_zk_snark_proof(proof_data: &str, _merkle_root: &str, _nullifier_hash: &str) -> bool {
+    pub fn verify_zk_snark_proof(
+        proof_data: &str,
+        _merkle_root: &str,
+        _nullifier_hash: &str,
+    ) -> bool {
         let _ = proof_data;
         false
     }
@@ -208,7 +233,12 @@ impl PrivacyPoolManager {
     }
 
     /// Registers a new privacy pool.
-    pub fn create_pool(&mut self, asset: AtlantisAsset, denomination: f64, holding_account: Uuid) -> Result<Uuid, PrivacyPoolError> {
+    pub fn create_pool(
+        &mut self,
+        asset: AtlantisAsset,
+        denomination: f64,
+        holding_account: Uuid,
+    ) -> Result<Uuid, PrivacyPoolError> {
         let pool = AtlantisPrivacyPool::new(asset, denomination, holding_account)?;
         let id = pool.id;
         self.pools.insert(id, pool);

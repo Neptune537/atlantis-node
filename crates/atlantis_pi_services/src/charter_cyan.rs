@@ -23,12 +23,12 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tide_ledger::privacy_pool::PRIVACY_WITHDRAWALS_ENABLED;
 use tokio::process::Command;
 use tokio::sync::RwLock;
 use tower_http::cors::CorsLayer;
 use tracing::{info, warn};
 use uuid::Uuid;
-use tide_ledger::privacy_pool::PRIVACY_WITHDRAWALS_ENABLED;
 
 const DEFAULT_BIND: &str = "127.0.0.1:8787";
 const DEFAULT_STATE_PATH: &str = "/home/zero/projects/Kuroshio Gyre/data/charter_cyan_state.json";
@@ -678,8 +678,9 @@ impl EngineState {
                 executed: false,
                 audit: self.latest_audit.clone(),
                 trade: None,
-                note: "Private settlement unavailable: Tide Ledger privacy withdrawals are disabled."
-                    .to_string(),
+                note:
+                    "Private settlement unavailable: Tide Ledger privacy withdrawals are disabled."
+                        .to_string(),
             };
         }
         let side_norm = match req.side.trim().to_ascii_lowercase().as_str() {
@@ -1263,7 +1264,6 @@ async fn get_status(State(engine): State<SharedEngine>) -> Json<Value> {
     }))
 }
 
-
 fn privacy_pool_ready() -> bool {
     PRIVACY_WITHDRAWALS_ENABLED
 }
@@ -1821,6 +1821,7 @@ mod tests {
 
         let buy_res = engine.execute_paper_order(
             &PaperOrderInput {
+                private_settlement: false,
                 side: "Buy".into(),
                 size_sol: 2.0,
                 reason: Some("Test dip entry".into()),
@@ -1854,6 +1855,7 @@ mod tests {
 
         let sell_res = engine.execute_paper_order(
             &PaperOrderInput {
+                private_settlement: false,
                 side: "Sell".into(),
                 size_sol: 2.0,
                 reason: Some("Test profit take".into()),
@@ -1905,6 +1907,7 @@ mod tests {
 
         let low_conv = engine.execute_paper_order(
             &PaperOrderInput {
+                private_settlement: false,
                 side: "Buy".into(),
                 size_sol: 1.0,
                 reason: Some("Low conviction".into()),
@@ -1921,6 +1924,7 @@ mod tests {
 
         let high_fee = engine.execute_paper_order(
             &PaperOrderInput {
+                private_settlement: false,
                 side: "Buy".into(),
                 size_sol: 0.001,
                 reason: Some("Dust trade".into()),
