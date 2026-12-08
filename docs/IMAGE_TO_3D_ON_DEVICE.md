@@ -27,8 +27,11 @@ Provenance used on this host: Hugging Face
 weights descend from `stabilityai/TripoSR` (MIT).
 
 User-space ONNX Runtime: official `onnxruntime-linux-x64-1.22.0` extracted under
-`~/.local/share/onnxruntime/current` and linked into `~/.local/lib/`. OpenVINO EP
-is preferred when present; otherwise oneDNN / CPU fallback is used.
+`~/.local/share/onnxruntime/current` and linked into `~/.local/lib/`. The Rust
+`ort` crate is built **without** `api-22` EP auto-selection (vanilla ORT aborts on
+empty `OrtEpDevice` lists). OpenVINO/OneDNN register only when host OpenVINO libs
+exist or `ATLANTIS_3D_ENABLE_OPENVINO=1`; otherwise sessions use the built-in CPU
+EP. TripoSR marching iso defaults to `25.0` (`ATLANTIS_3D_ISO_LEVEL`).
 
 ## Build / run
 

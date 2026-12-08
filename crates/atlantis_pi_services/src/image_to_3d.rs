@@ -286,6 +286,31 @@ pub fn discover_ort_dylib() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+/// Vanilla Microsoft ORT builds abort when OpenVINO EP is registered with an empty
+/// `OrtEpDevice` list. Only opt in when OpenVINO libs are present or explicitly forced.
+pub fn openvino_ep_available() -> bool {
+    if std::env::var_os("ATLANTIS_3D_ENABLE_OPENVINO").is_some_and(|v| v == "1" || v == "true") {
+        return true;
+    }
+    if std::env::var_os("ATLANTIS_3D_DISABLE_OPENVINO").is_some_and(|v| v == "1" || v == "true") {
+        return false;
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        candidates.push(PathBuf::from(&home).join(".local/lib/libopenvino.so"));
+        candidates
+            .push(PathBuf::from(&home).join(".local/lib/libonnxruntime_providers_openvino.so"));
+        candidates.push(
+            PathBuf::from(&home)
+                .join(".local/share/onnxruntime/current/lib/libonnxruntime_providers_openvino.so"),
+        );
+    }
+    candidates.push(PathBuf::from("/usr/local/lib/libopenvino.so"));
+    candidates.push(PathBuf::from("/usr/lib/libopenvino.so"));
+    candidates.push(PathBuf::from("/usr/lib/x86_64-linux-gnu/libopenvino.so"));
+    candidates.into_iter().any(|p| p.is_file())
+}
+
 pub fn read_available_ram_mb() -> u64 {
     let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") else {
         return 4096;
@@ -583,20 +608,29 @@ impl ImageTo3dService {
                 return Err(format!("ORT_DYLIB_PATH '{}' does not exist", dylib.display()));
             }
             let _ = std::fs::create_dir_all(&self.config.openvino_cache_dir);
-            let cache_dir_str = self.config.openvino_cache_dir.display().to_string();
 
-            let ov_ep = ep::OpenVINO::default()
-                .with_device_type(&probe.selected_ov_device)
-                .with_cache_dir(&cache_dir_str)
-                .with_precision("FP16")
-                .with_opencl_throttling(true)
-                .build();
-            let onednn_ep = ep::OneDNN::default().with_arena_allocator(true).build();
-
-            ort::init_from(dylib)
+            // Vanilla Microsoft ORT 1.22 aborts if OpenVINO/OneDNN plugin EPs are registered with
+            // an empty OrtEpDevice list. Default CPU works; optional EPs only when host libs exist.
+            let builder = ort::init_from(dylib)
                 .map_err(|e| format!("Failed loading '{}': {}", dylib.display(), e))?
-                .with_name("atlantis_triposr")
-                .with_execution_providers([ov_ep, onednn_ep])
+                .with_name("atlantis_triposr");
+
+            let builder = if openvino_ep_available() {
+                let cache_dir_str = self.config.openvino_cache_dir.display().to_string();
+                let ov_ep = ep::OpenVINO::default()
+                    .with_device_type(&probe.selected_ov_device)
+                    .with_cache_dir(&cache_dir_str)
+                    .with_precision("FP16")
+                    .with_opencl_throttling(true)
+                    .build();
+                let onednn_ep = ep::OneDNN::default().with_arena_allocator(true).build();
+                builder.with_execution_providers([ov_ep, onednn_ep])
+            } else {
+                let _ = probe;
+                builder
+            };
+
+            builder
                 .commit_or_build_compat()
                 .map_err(|e| format!("Failed creating ONNX Runtime environment: {}", e))
         });
@@ -674,8 +708,6 @@ impl ImageTo3dService {
 
         let all_coords = build_grid_coordinates(grid_res);
         let chunk_pts = self.config.query_chunk_size.max(1024);
-        let triplane_ref = TensorRef::from_array_view(&triplane_owned)
-            .map_err(|e| ImageTo3dError::OrtRuntime(e.to_string()))?;
 
         for start in (0..total_pts).step_by(chunk_pts) {
             let end = (start + chunk_pts).min(total_pts);
@@ -686,11 +718,14 @@ impl ImageTo3dService {
                 chunk[[0, i, 1]] = c[1];
                 chunk[[0, i, 2]] = c[2];
             }
+            // Recreate TensorRefs each chunk — TensorRef::clone aborts on some ORT builds.
+            let triplane_ref = TensorRef::from_array_view(&triplane_owned)
+                .map_err(|e| ImageTo3dError::OrtRuntime(e.to_string()))?;
             let coord_ref = TensorRef::from_array_view(&chunk)
                 .map_err(|e| ImageTo3dError::OrtRuntime(e.to_string()))?;
             let q_out = loaded
                 .query
-                .run(ort::inputs![triplane_ref.clone(), coord_ref])
+                .run(ort::inputs![triplane_ref, coord_ref])
                 .map_err(|e| {
                     ImageTo3dError::OrtRuntime(format!("Query inference failed: {}", e))
                 })?;
@@ -720,7 +755,46 @@ impl ImageTo3dService {
             }
         }
 
-        let mesh = extract_isosurface_tetrahedra(&densities, &colors, grid_res, 0.0, max_faces)?;
+        // TripoSR config.yaml defaults `mc_threshold` to 25.0 on activated density.
+        let iso_level = std::env::var("ATLANTIS_3D_ISO_LEVEL")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(25.0);
+        let mesh = match extract_isosurface_tetrahedra(
+            &densities, &colors, grid_res, iso_level, max_faces,
+        ) {
+            Ok(m) => m,
+            Err(ImageTo3dError::MeshExport(_)) => {
+                // Adaptive fallback when fixed threshold yields an empty shell.
+                let mut vals = densities.clone();
+                vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let mid = vals.get(vals.len() / 2).copied().unwrap_or(iso_level);
+                let dmin = vals.first().copied().unwrap_or(0.0);
+                let dmax = vals.last().copied().unwrap_or(0.0);
+                let candidates = [iso_level, 10.0, 5.0, 1.0, mid, (dmin + dmax) * 0.5];
+                let mut last_err = None;
+                let mut recovered = None;
+                for thr in candidates {
+                    match extract_isosurface_tetrahedra(
+                        &densities, &colors, grid_res, thr, max_faces,
+                    ) {
+                        Ok(m) => {
+                            recovered = Some(m);
+                            break;
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                recovered.ok_or_else(|| {
+                    last_err.unwrap_or_else(|| {
+                        ImageTo3dError::MeshExport(format!(
+                            "Marching extraction produced zero triangles (density min={dmin} max={dmax} median={mid})"
+                        ))
+                    })
+                })?
+            }
+            Err(e) => return Err(e),
+        };
         Ok((mesh, loaded.backend))
     }
 
@@ -895,38 +969,45 @@ fn build_session_with_fallback(
     cache_dir: &str,
     dg1_detected: bool,
 ) -> Result<(Session, InferenceBackend), ImageTo3dError> {
-    let ov_backend = if ov_device == "GPU.1" || (ov_device == "GPU" && dg1_detected) {
-        InferenceBackend::OpenVinoDg1
-    } else if ov_device.starts_with("GPU") {
-        InferenceBackend::OpenVinoIgpu
-    } else {
-        InferenceBackend::OpenVinoCpu
-    };
+    // Do not enable ort `api-22` EP auto-selection against vanilla Microsoft ORT: empty
+    // OrtEpDevice lists abort (MaxEfficiency) or error (PreferCPU). Classic session create
+    // falls through to the built-in CPU EP. OpenVINO/OneDNN only when host libs exist.
+    if openvino_ep_available() {
+        let ov_backend = if ov_device == "GPU.1" || (ov_device == "GPU" && dg1_detected) {
+            InferenceBackend::OpenVinoDg1
+        } else if ov_device.starts_with("GPU") {
+            InferenceBackend::OpenVinoIgpu
+        } else {
+            InferenceBackend::OpenVinoCpu
+        };
 
-    let ov_ep = ep::OpenVINO::default()
-        .with_device_type(ov_device)
-        .with_cache_dir(cache_dir)
-        .with_precision("FP16")
-        .with_opencl_throttling(true)
-        .build();
-    if let Ok(builder) = Session::builder(env) {
-        if let Ok(mut builder) = builder.with_execution_providers([ov_ep]) {
-            if let Ok(sess) = builder.commit_from_file(model_path) {
-                return Ok((sess, ov_backend));
+        let ov_ep = ep::OpenVINO::default()
+            .with_device_type(ov_device)
+            .with_cache_dir(cache_dir)
+            .with_precision("FP16")
+            .with_opencl_throttling(true)
+            .build();
+        if let Ok(builder) = Session::builder(env) {
+            if let Ok(mut builder) = builder.with_execution_providers([ov_ep]) {
+                if let Ok(sess) = builder.commit_from_file(model_path) {
+                    return Ok((sess, ov_backend));
+                }
             }
         }
-    }
 
-    let onednn_ep = ep::OneDNN::default().with_arena_allocator(true).build();
-    if let Ok(builder) = Session::builder(env) {
-        if let Ok(mut builder) = builder.with_execution_providers([onednn_ep]) {
-            if let Ok(sess) = builder.commit_from_file(model_path) {
-                return Ok((sess, InferenceBackend::OneDnnCpu));
+        let onednn_ep = ep::OneDNN::default().with_arena_allocator(true).build();
+        if let Ok(builder) = Session::builder(env) {
+            if let Ok(mut builder) = builder.with_execution_providers([onednn_ep]) {
+                if let Ok(sess) = builder.commit_from_file(model_path) {
+                    return Ok((sess, InferenceBackend::OneDnnCpu));
+                }
             }
         }
     }
 
     let sess = Session::builder(env)
+        .map_err(|e| ImageTo3dError::OrtRuntime(e.to_string()))?
+        .with_execution_providers([ep::CPU::default().with_arena_allocator(true).build()])
         .map_err(|e| ImageTo3dError::OrtRuntime(e.to_string()))?
         .commit_from_file(model_path)
         .map_err(|e| {
@@ -1209,9 +1290,9 @@ pub fn extract_isosurface_tetrahedra(
     }
 
     if indices.is_empty() {
-        return Err(ImageTo3dError::MeshExport(
-            "Marching extraction produced zero triangles at iso_level=0".into(),
-        ));
+        return Err(ImageTo3dError::MeshExport(format!(
+            "Marching extraction produced zero triangles at iso_level={iso_level}"
+        )));
     }
 
     // Enforce max_faces budget by uniform stride decimation if needed

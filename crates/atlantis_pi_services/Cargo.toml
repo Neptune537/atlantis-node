@@ -33,7 +33,9 @@ naga = { version = "30.0.1", features = ["wgsl-in", "spv-out"] }
 bytemuck = { version = "1.18", features = ["derive"] }
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 
-ort = { version = "2.0.0-rc.15", optional = true, default-features = false, features = ["std", "ndarray", "load-dynamic", "openvino", "onednn", "api-22"] }
+# Avoid ort `api-22` EP auto-selection: vanilla Microsoft ORT 1.22 aborts / fails with empty
+# OrtEpDevice lists under MaxEfficiency/PreferCPU. Classic session create uses built-in CPU EP.
+ort = { version = "2.0.0-rc.15", optional = true, default-features = false, features = ["std", "ndarray", "load-dynamic", "openvino", "onednn"] }
 ndarray = { version = "0.17", optional = true }
 image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg", "webp"] }
 reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls", "json"] }
