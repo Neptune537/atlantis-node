@@ -1,10 +1,8 @@
 //! # Atlantis Privacy Pool & zk-SNARK Nullifier Engine
 //!
-//! Implements decentralized, non-custodial privacy pools modeled after Tornado Cash / zk-SNARK architecture:
-//! - **Fixed-Denomination Smart Contract Pool:** Blends deposits into uniform denominations to destroy amount-based clustering.
-//! - **Merkle Tree Commitments:** Deposits append a cryptographic commitment `Hash(secret, nullifier)` to an on-chain incremental tree.
-//! - **Zero-Knowledge Proof of Membership:** Withdrawals prove membership in the tree and right-to-spend without disclosing which commitment belongs to the user.
-//! - **Nullifier Registry:** Records the public `Hash(nullifier)` on-chain to strictly prevent double-spending while completely breaking the transaction lineage between depositor and recipient.
+//! Prototype privacy pool data model. Withdrawals are disabled until a real proof verifier is integrated.
+//! The commitment and Merkle-root helpers are placeholders, not cryptographic implementations.
+//! Deposit records are local data structures. No withdrawal is accepted by this module.
 
 use atlantis_protocol::AtlantisAsset;
 use serde::{Deserialize, Serialize};
@@ -30,6 +28,7 @@ pub enum PrivacyPoolError {
 
 /// Permitted uniform denominations in Atlantis Privacy Pools to ensure maximum anonymity set size.
 pub const PERMITTED_DENOMINATIONS: &[f64] = &[1.0, 10.0, 50.0, 100.0, 500.0, 1000.0];
+pub const PRIVACY_WITHDRAWALS_ENABLED: bool = false;
 
 /// Cryptographic deposit receipt held client-side (off-chain) by the depositor.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,7 +144,7 @@ impl AtlantisPrivacyPool {
         Ok((leaf_index, new_root))
     }
 
-    /// Verifies zk-SNARK proof and executes withdrawal to a fresh unlinked recipient address.
+    /// Rejects withdrawals until a real proof system and settlement path are integrated.
     pub fn verify_and_spend_withdrawal(
         &mut self,
         proof: &ZkWithdrawProof,
@@ -191,13 +190,14 @@ impl AtlantisPrivacyPool {
         format!("{:016x}{:016x}", leaves.len(), combined.len() * 31 + 17)
     }
 
-    /// Verifies mock / cryptographic zk-SNARK proof structure.
+    /// Fail closed: a nonempty string is not a zero-knowledge proof.
     pub fn verify_zk_snark_proof(
         proof_data: &str,
         _merkle_root: &str,
         _nullifier_hash: &str,
     ) -> bool {
-        !proof_data.trim().is_empty() && !proof_data.starts_with("INVALID")
+        let _ = proof_data;
+        false
     }
 
     /// Generates a local client-side commitment and secret note.
@@ -256,7 +256,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_privacy_pool_deposit_and_unlinked_withdrawal() {
+    fn test_privacy_pool_rejects_unverified_withdrawal() {
         let holding_account = Uuid::new_v4();
         let mut pool = AtlantisPrivacyPool::new(AtlantisAsset::Usdc, 100.0, holding_account)
             .expect("Pool creation should succeed");
@@ -292,20 +292,13 @@ mod tests {
             zk_proof_data: "snark_proof_groth16_valid_membership".to_string(),
         };
 
-        // 3. Execute withdrawal - breaks public transactional link
-        let withdrawn_amount = pool
-            .verify_and_spend_withdrawal(&proof)
-            .expect("Withdrawal with valid proof must succeed");
-
-        assert_eq!(withdrawn_amount, 100.0);
-        assert_eq!(pool.total_withdrawals, 1);
-        assert!(pool.nullifier_registry.contains(&nullifier_hash));
-
-        // 4. Double spend attempt MUST fail
+        // A placeholder proof must never release funds or consume a nullifier.
         let double_spend_result = pool.verify_and_spend_withdrawal(&proof);
         assert!(matches!(
             double_spend_result,
-            Err(PrivacyPoolError::NullifierAlreadySpent(_))
+            Err(PrivacyPoolError::InvalidProofOrRootMismatch)
         ));
+        assert_eq!(pool.total_withdrawals, 0);
+        assert!(!pool.nullifier_registry.contains(&nullifier_hash));
     }
 }
