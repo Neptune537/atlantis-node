@@ -28,6 +28,7 @@ use tokio::sync::RwLock;
 use tower_http::cors::CorsLayer;
 use tracing::{info, warn};
 use uuid::Uuid;
+use tide_ledger::privacy_pool::PRIVACY_WITHDRAWALS_ENABLED;
 
 const DEFAULT_BIND: &str = "127.0.0.1:8787";
 const DEFAULT_STATE_PATH: &str = "/home/zero/projects/Kuroshio Gyre/data/charter_cyan_state.json";
@@ -654,6 +655,7 @@ impl EngineState {
         let req = PaperOrderInput {
             side: audit.proposed_action.clone(),
             size_sol: audit.recommended_size_sol,
+            private_settlement: false,
             reason: Some(self.indicators.signal_reason.clone()),
             actor: Some(actor),
             conviction: Some(audit.conviction_score),
@@ -671,6 +673,15 @@ impl EngineState {
         req: &PaperOrderInput,
         now_unix: u64,
     ) -> PaperEvaluationResult {
+        if req.private_settlement {
+            return PaperEvaluationResult {
+                executed: false,
+                audit: self.latest_audit.clone(),
+                trade: None,
+                note: "Private settlement unavailable: Tide Ledger privacy withdrawals are disabled."
+                    .to_string(),
+            };
+        }
         let side_norm = match req.side.trim().to_ascii_lowercase().as_str() {
             "buy" => "Buy",
             "sell" => "Sell",
@@ -886,6 +897,8 @@ impl EngineState {
 pub struct PaperOrderInput {
     pub side: String,
     pub size_sol: f64,
+    #[serde(default)]
+    pub private_settlement: bool,
     #[serde(default)]
     pub reason: Option<String>,
     #[serde(default)]
@@ -1201,6 +1214,7 @@ async fn get_health(State(engine): State<SharedEngine>) -> Json<Value> {
         "dry_run": dry_run,
         "execution_mode": exec_mode,
         "real_value_locked": dry_run,
+        "privacy_pool_ready": privacy_pool_ready(),
         "wallet_pubkey": Value::Null,
         "assigned_manager": guard.portfolio.assigned_manager,
         "auto_paper_trade": guard.portfolio.auto_paper_trade,
@@ -1232,6 +1246,7 @@ async fn get_status(State(engine): State<SharedEngine>) -> Json<Value> {
         "dry_run": dry_run,
         "execution_mode": exec_mode,
         "real_value_locked": dry_run,
+        "privacy_pool": privacy_pool_status(),
         "wallet_pubkey": Value::Null,
         "assigned_manager": guard.portfolio.assigned_manager,
         "support_squad": guard.portfolio.support_squad,
@@ -1246,6 +1261,24 @@ async fn get_status(State(engine): State<SharedEngine>) -> Json<Value> {
         "recent_trades": recent_trades,
         "geodetic_anchor": guard.geodetic_anchor,
     }))
+}
+
+
+fn privacy_pool_ready() -> bool {
+    PRIVACY_WITHDRAWALS_ENABLED
+}
+
+fn privacy_pool_status() -> Value {
+    json!({
+        "component": "tide_ledger::privacy_pool",
+        "withdrawals_ready": privacy_pool_ready(),
+        "private_settlement_enabled": false,
+        "reason": "Proof verifier and settlement integration are incomplete"
+    })
+}
+
+async fn get_privacy_status() -> Json<Value> {
+    Json(privacy_pool_status())
 }
 
 async fn get_strategy(State(engine): State<SharedEngine>) -> Json<Value> {
@@ -1606,6 +1639,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let app = Router::new()
+        .route("/privacy", get(get_privacy_status))
         .route("/health", get(get_health))
         .route("/api/status", get(get_status))
         .route("/api/strategy", get(get_strategy))

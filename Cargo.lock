@@ -88,6 +88,7 @@ dependencies = [
  "sha2",
  "solana_programs",
  "thiserror 1.0.69",
+ "tide_ledger",
  "tokio",
  "tower-http 0.5.2",
  "tracing",
