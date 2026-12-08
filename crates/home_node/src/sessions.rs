@@ -466,7 +466,15 @@ impl SessionStore {
                 notes TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
-                PRIMARY KEY (principal, destination_id));").map_err(|e| e.to_string())?;
+                PRIMARY KEY (principal, destination_id));
+            CREATE TABLE IF NOT EXISTS kuroshio_social_links (
+                principal TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                external_id TEXT NOT NULL,
+                linked_at INTEGER NOT NULL,
+                PRIMARY KEY (principal, provider));
+            CREATE UNIQUE INDEX IF NOT EXISTS kuroshio_social_links_provider_id
+                ON kuroshio_social_links(provider, external_id);").map_err(|e| e.to_string())?;
         let _ = db.execute(
             "ALTER TABLE node_browser_sessions ADD COLUMN screen_id TEXT NOT NULL DEFAULT 'display-0'",
             [],
@@ -565,6 +573,108 @@ impl SessionStore {
             )
             .optional()
             .map_err(|e| e.to_string())
+    }
+
+    /// Link a social credential (Google sub or Discord snowflake) onto a Kuroshio ID / Pearl principal.
+    /// Discord snowflake is an account link only — never the Atlantis DID itself.
+    pub fn link_social_credential(
+        &mut self,
+        principal: &str,
+        provider: &str,
+        external_id: &str,
+        now: u64,
+    ) -> Result<(), String> {
+        if !principal.starts_with("did:atlantis:") {
+            return Err("Invalid identity".into());
+        }
+        let provider = crate::validate_social_provider(provider)?;
+        let external_id = match provider {
+            crate::PROVIDER_DISCORD => crate::validate_discord_snowflake(external_id)?,
+            crate::PROVIDER_GOOGLE => crate::validate_google_sub(external_id)?,
+            _ => return Err("Unsupported social provider".into()),
+        };
+        let tx = self.db.transaction().map_err(|e| e.to_string())?;
+        let registered: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM auth_accounts WHERE principal=?1)",
+                [principal],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !registered {
+            return Err("Unknown account".into());
+        }
+        let existing_for_principal: Option<String> = tx
+            .query_row(
+                "SELECT external_id FROM kuroshio_social_links WHERE principal=?1 AND provider=?2",
+                params![principal, provider],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if existing_for_principal
+            .as_deref()
+            .is_some_and(|id| id != external_id)
+        {
+            return Err(format!(
+                "{provider} already linked on this Kuroshio ID; replacement requires recovery"
+            ));
+        }
+        let owner_of_external: Option<String> = tx
+            .query_row(
+                "SELECT principal FROM kuroshio_social_links WHERE provider=?1 AND external_id=?2",
+                params![provider, external_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if owner_of_external
+            .as_deref()
+            .is_some_and(|did| did != principal)
+        {
+            return Err(format!(
+                "{provider} credential already belongs to another Kuroshio ID"
+            ));
+        }
+        tx.execute(
+            "INSERT INTO kuroshio_social_links(principal, provider, external_id, linked_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(principal, provider) DO UPDATE SET
+               external_id=excluded.external_id,
+               linked_at=excluded.linked_at",
+            params![principal, provider, external_id, now],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn social_external_id(
+        &self,
+        principal: &str,
+        provider: &str,
+    ) -> Result<Option<String>, String> {
+        let provider = crate::validate_social_provider(provider)?;
+        self.db
+            .query_row(
+                "SELECT external_id FROM kuroshio_social_links WHERE principal=?1 AND provider=?2",
+                params![principal, provider],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn kuroshio_id_profile(
+        &self,
+        principal: &str,
+    ) -> Result<crate::KuroshioIdProfile, String> {
+        Ok(crate::KuroshioIdProfile::from_bindings(
+            principal,
+            self.social_external_id(principal, crate::PROVIDER_GOOGLE)?,
+            self.social_external_id(principal, crate::PROVIDER_DISCORD)?,
+            self.wallet(principal)?,
+        ))
     }
     pub fn set_club_presence(
         &mut self,
@@ -2638,5 +2748,67 @@ mod tests {
 
         drop(store);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn kuroshio_id_google_and_discord_links_are_unique_and_durable() {
+        let path =
+            std::env::temp_dir().join(format!("kuroshio-id-{}.sqlite", uuid::Uuid::new_v4()));
+        let _ = std::fs::remove_file(&path);
+        let mut store = SessionStore::open(&path).unwrap();
+        store.issue("did:atlantis:alice", 100, 5000).unwrap();
+        store.issue("did:atlantis:bob", 100, 5000).unwrap();
+
+        store
+            .link_social_credential(
+                "did:atlantis:alice",
+                crate::PROVIDER_GOOGLE,
+                "google-alice-sub",
+                100,
+            )
+            .unwrap();
+        store
+            .link_social_credential(
+                "did:atlantis:alice",
+                crate::PROVIDER_DISCORD,
+                "686741576042414080",
+                101,
+            )
+            .unwrap();
+
+        let profile = store.kuroshio_id_profile("did:atlantis:alice").unwrap();
+        assert_eq!(profile.kuroshio_id, "did:atlantis:alice");
+        assert_eq!(profile.google_sub.as_deref(), Some("google-alice-sub"));
+        assert_eq!(
+            profile.discord_snowflake.as_deref(),
+            Some("686741576042414080")
+        );
+        assert!(!profile.paid_discord_required);
+
+        assert!(store
+            .link_social_credential(
+                "did:atlantis:bob",
+                crate::PROVIDER_DISCORD,
+                "686741576042414080",
+                102,
+            )
+            .is_err());
+        assert!(store
+            .link_social_credential(
+                "did:atlantis:alice",
+                crate::PROVIDER_DISCORD,
+                "1573124121968255097",
+                103,
+            )
+            .is_err());
+
+        drop(store);
+        let store = SessionStore::open(&path).unwrap();
+        let profile = store.kuroshio_id_profile("did:atlantis:alice").unwrap();
+        assert_eq!(
+            profile.discord_snowflake.as_deref(),
+            Some("686741576042414080")
+        );
+        let _ = std::fs::remove_file(path);
     }
 }

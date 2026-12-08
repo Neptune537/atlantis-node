@@ -66,6 +66,52 @@ pub struct SyncJwksRequest {
     pub jwks_json: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscordLinkRequest {
+    /// OAuth authorization code from Discord (preferred).
+    #[serde(default)]
+    pub code: Option<String>,
+    /// Optional pre-exchanged Discord access token (tests / trusted local clients).
+    #[serde(default)]
+    pub access_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DiscordTokenResponse {
+    access_token: String,
+    #[serde(default)]
+    token_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DiscordUser {
+    id: String,
+    #[serde(default)]
+    username: Option<String>,
+}
+
+fn discord_oauth_client_id() -> Option<String> {
+    std::env::var("DISCORD_OAUTH_CLIENT_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn discord_oauth_client_secret() -> Option<String> {
+    std::env::var("DISCORD_OAUTH_CLIENT_SECRET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn discord_oauth_redirect_uri() -> String {
+    std::env::var("DISCORD_OAUTH_REDIRECT_URI")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:8087/api/auth/discord/callback".into())
+}
+
 fn bearer(headers: &HeaderMap) -> Result<&str, (StatusCode, String)> {
     headers
         .get(axum::http::header::AUTHORIZATION)
@@ -286,7 +332,7 @@ async fn get_auth_me(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let principal = authenticate_session(&state, &headers)?;
-    let wallet = state
+    let profile = state
         .sessions
         .lock()
         .map_err(|_| {
@@ -295,16 +341,259 @@ async fn get_auth_me(
                 "Identity store unavailable".into(),
             )
         })?
-        .wallet(&principal)
+        .kuroshio_id_profile(&principal)
         .map_err(|_| {
             (
                 StatusCode::SERVICE_UNAVAILABLE,
-                "Wallet lookup failed".into(),
+                "Kuroshio ID lookup failed".into(),
             )
         })?;
-    Ok(Json(
-        serde_json::json!({"principal_did":principal,"linked_solana_wallet":wallet}),
-    ))
+    Ok(Json(serde_json::json!({
+        "principal_did": profile.principal_did,
+        "kuroshio_id": profile.kuroshio_id,
+        "google_sub": profile.google_sub,
+        "discord_snowflake": profile.discord_snowflake,
+        "linked_solana_wallet": profile.linked_solana_wallet,
+        "paid_discord_required": profile.paid_discord_required,
+        "pearl": true,
+    })))
+}
+
+async fn get_discord_config() -> Json<serde_json::Value> {
+    let client_id = discord_oauth_client_id();
+    let redirect_uri = discord_oauth_redirect_uri();
+    let authorize_url = client_id.as_ref().map(|id| {
+        format!(
+            "https://discord.com/api/oauth2/authorize?client_id={}&redirect_uri={}&response_type=code&scope=identify",
+            urlencoding_minimal(id),
+            urlencoding_minimal(&redirect_uri)
+        )
+    });
+    Json(serde_json::json!({
+        "enabled": client_id.is_some(),
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "scope": "identify",
+        "authorize_url": authorize_url,
+        "paid_discord_required": false,
+        "notes": "Free Discord OAuth identify only — link snowflake to Kuroshio ID after Google sign-in. No Nitro/Boosts.",
+    }))
+}
+
+fn urlencoding_minimal(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+async fn exchange_discord_code(code: &str) -> Result<String, (StatusCode, String)> {
+    let client_id = discord_oauth_client_id().ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "DISCORD_OAUTH_CLIENT_ID unset".into(),
+    ))?;
+    let client_secret = discord_oauth_client_secret().ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "DISCORD_OAUTH_CLIENT_SECRET unset".into(),
+    ))?;
+    let redirect_uri = discord_oauth_redirect_uri();
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .user_agent("atlantis-auth-api/kuroshio-id")
+        .build()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Discord HTTP client unavailable".into(),
+            )
+        })?;
+    let resp = http
+        .post("https://discord.com/api/v10/oauth2/token")
+        .form(&[
+            ("client_id", client_id.as_str()),
+            ("client_secret", client_secret.as_str()),
+            ("grant_type", "authorization_code"),
+            ("code", code.trim()),
+            ("redirect_uri", redirect_uri.as_str()),
+        ])
+        .send()
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::BAD_GATEWAY,
+                "Discord token exchange failed".into(),
+            )
+        })?;
+    let status = resp.status();
+    let body: DiscordTokenResponse = resp.json().await.map_err(|_| {
+        (
+            StatusCode::BAD_GATEWAY,
+            "Discord token response invalid".into(),
+        )
+    })?;
+    if !status.is_success() || body.access_token.trim().is_empty() {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Discord OAuth code rejected".into(),
+        ));
+    }
+    Ok(body.access_token)
+}
+
+async fn fetch_discord_user(access_token: &str) -> Result<DiscordUser, (StatusCode, String)> {
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .user_agent("atlantis-auth-api/kuroshio-id")
+        .build()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Discord HTTP client unavailable".into(),
+            )
+        })?;
+    let resp = http
+        .get("https://discord.com/api/v10/users/@me")
+        .bearer_auth(access_token.trim())
+        .send()
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::BAD_GATEWAY,
+                "Discord user lookup failed".into(),
+            )
+        })?;
+    let status = resp.status();
+    let user: DiscordUser = resp.json().await.map_err(|_| {
+        (
+            StatusCode::BAD_GATEWAY,
+            "Discord user response invalid".into(),
+        )
+    })?;
+    if !status.is_success() {
+        return Err((StatusCode::UNAUTHORIZED, "Discord access token rejected".into()));
+    }
+    home_node::validate_discord_snowflake(&user.id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(user)
+}
+
+async fn post_discord_link(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<DiscordLinkRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let principal = authenticate_session(&state, &headers)?;
+    let access_token = if let Some(token) = req
+        .access_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        token.to_string()
+    } else if let Some(code) = req.code.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        exchange_discord_code(code).await?
+    } else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Provide Discord OAuth code or access_token".into(),
+        ));
+    };
+    let user = fetch_discord_user(&access_token).await?;
+    let now = current_time()?;
+    state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Identity store unavailable".into(),
+            )
+        })?
+        .link_social_credential(
+            &principal,
+            home_node::PROVIDER_DISCORD,
+            &user.id,
+            now,
+        )
+        .map_err(|e| (StatusCode::CONFLICT, e))?;
+    let profile = state
+        .sessions
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Identity store unavailable".into(),
+            )
+        })?
+        .kuroshio_id_profile(&principal)
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Kuroshio ID lookup failed".into(),
+            )
+        })?;
+    Ok(Json(serde_json::json!({
+        "linked": true,
+        "discord_snowflake": user.id,
+        "discord_username": user.username,
+        "kuroshio_id": profile.kuroshio_id,
+        "principal_did": profile.principal_did,
+        "google_sub": profile.google_sub,
+        "paid_discord_required": false,
+    })))
+}
+
+async fn get_discord_callback(
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Result<axum::response::Html<String>, (StatusCode, String)> {
+    let code = query
+        .get("code")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let err = query.get("error").cloned().unwrap_or_else(|| "missing OAuth code".into());
+    let payload = if let Some(code) = code.as_ref() {
+        serde_json::json!({"type":"kuroshio-discord-oauth","code":code})
+    } else {
+        serde_json::json!({"type":"kuroshio-discord-oauth","error":err})
+    };
+    let payload_js = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+    let display = code
+        .as_deref()
+        .map(|c| html_escape(c))
+        .unwrap_or_else(|| html_escape(&err));
+    let title = if code.is_some() {
+        "Discord linked to Kuroshio ID"
+    } else {
+        "Discord link incomplete"
+    };
+    let body = format!(
+        "<!doctype html><html><body style=\"font-family:sans-serif;background:#061018;color:#d7f6ff;padding:2rem\">\
+         <h1>{title}</h1>\
+         <p>Free Discord OAuth (`identify` only). Finish the link from BlackBoard / Pearl after Google sign-in. Nitro/Boosts are never required.</p>\
+         <code style=\"word-break:break-all\">{display}</code>\
+         <script>if (window.opener) {{ window.opener.postMessage({payload_js}, '*'); }}</script>\
+         </body></html>"
+    );
+    Ok(axum::response::Html(body))
+}
+
+fn html_escape(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| match c {
+            '&' => "&amp;".into(),
+            '<' => "&lt;".into(),
+            '>' => "&gt;".into(),
+            '"' => "&quot;".into(),
+            '\'' => "&#39;".into(),
+            _ => c.to_string(),
+        })
+        .collect()
 }
 
 async fn get_account_estate(
@@ -784,22 +1073,27 @@ async fn post_auth_oidc_login(
                 "Session persistence failed".into(),
             )
         })?;
-    session.linked_solana_wallet = state
-        .sessions
-        .lock()
-        .map_err(|_| {
+    {
+        let mut sessions = state.sessions.lock().map_err(|_| {
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Identity store unavailable".into(),
             )
-        })?
-        .wallet(&session.did)
-        .map_err(|_| {
+        })?;
+        // Bind Google sub onto Kuroshio ID (social anchor; DID remains Pearl principal).
+        let _ = sessions.link_social_credential(
+            &session.did,
+            home_node::PROVIDER_GOOGLE,
+            &session.subject,
+            now,
+        );
+        session.linked_solana_wallet = sessions.wallet(&session.did).map_err(|_| {
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Wallet lookup failed".into(),
             )
         })?;
+    }
     session.session_token = token;
     session.expires_at_s = expires;
     Ok(Json(session))
@@ -1008,6 +1302,9 @@ fn auth_router(state: Arc<AppState>, origins: Vec<HeaderValue>) -> Router {
     Router::new()
         .route("/api/auth/oidc", post(post_auth_oidc_login))
         .route("/api/auth/me", get(get_auth_me))
+        .route("/api/auth/discord/config", get(get_discord_config))
+        .route("/api/auth/discord/callback", get(get_discord_callback))
+        .route("/api/auth/discord/link", post(post_discord_link))
         .route("/api/auth/estate", get(get_account_estate))
         .route("/api/auth/estate/planet", post(post_personal_planet))
         .route(

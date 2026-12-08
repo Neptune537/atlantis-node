@@ -28,7 +28,7 @@ crossterm.workspace = true
 chacha20poly1305.workspace = true
 
 ring = "0.17.14"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 

@@ -73,3 +73,7 @@ path = "src/atlantis_sonar.rs"
 [[bin]]
 name = "charter_tick_feeder"
 path = "src/charter_tick_feeder.rs"
+
+[[bin]]
+name = "kuroshio_discord_ops"
+path = "src/kuroshio_discord_ops.rs"

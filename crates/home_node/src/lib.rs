@@ -27,9 +27,14 @@ pub use app_baseline_merge::*;
 pub mod studio_room_service;
 pub use studio_room_service::*;
 pub mod founding_guild;
+pub mod kuroshio_id;
 pub mod maps_gateway;
 pub mod network_vault;
 pub mod sbir_audit_agent;
+pub use kuroshio_id::{
+    validate_discord_snowflake, validate_google_sub, validate_social_provider, KuroshioIdProfile,
+    PROVIDER_DISCORD, PROVIDER_GOOGLE,
+};
 
 use ai_gate::LocalAiGate;
 use atlantis_protocol::{AtlantisAsset, JobCategory, KuroshioEventEnvelope, KuroshioEventPayload};
