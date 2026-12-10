@@ -106,3 +106,13 @@ When building, generating code, or scaffolding features for Atlantis, follow the
 
 3. **Modularity First:**
    - Design club features as pluggable components. A book club should only load reading tracker modules without loading nightlife crowd radar modules unless configured by the community admin.
+
+## Coding standards
+
+Canonical standards live in the Office Project Library (not this repo):
+
+- Index: `/cursor/stores/bc-3911ef7f-0af4-41c3-915b-0b3c7066a22a/docs/coding-standards.md`
+- Rust / C# / Python / Goose: same folder under `docs/coding-standards/`
+- Pre-PR skill: `/cursor/stores/bc-3911ef7f-0af4-41c3-915b-0b3c7066a22a/skills/pr-review/SKILL.md`
+
+**Non-negotiables (summary):** fmt/lint clean on touched code; no secrets in git; one ticket per PR (`OFF-*` / `bb_*`); Library wins on conflict. Run `pr-review` before opening or updating a pull request.
