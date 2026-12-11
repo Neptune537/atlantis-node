@@ -7,7 +7,17 @@
 //! - 2-of-3 Quorum directive relay directly into local `kuroshio-actuator` (:8900).
 //! - Delay-Tolerant Network (DTN) store-and-forward outbox persisted to disk.
 //! - Pure-Rust cryptographic integrity using ChaCha20-Poly1305 and Ed25519 authentication.
+//! - OFF-169: Bluetooth vault fallback — trusted MAC allowlist + `kuroshio-pair-v1` enrollment,
+//!   ChaCha20-Poly1305 vault deltas over BlueZ when IP is partitioned, nmcli apply when home
+//!   Wi-Fi is lost (mockable; never logs PSKs). Live Pi radio verify is deferred.
 
+use atlantis_pi_services::bluetooth_vault_fallback::{
+    allowlist_path, derive_bt_vault_key, issue_pair_challenge, respond_to_pair_challenge,
+    sync_vault_over_bt_when_partitioned, vault_epoch_hash, verify_and_enroll_pair, BtNodeAdvert,
+    BtSyncReport, DryRunWifiApply, MeshEndpointDelta, MockBlueZ, PairChallenge, PairResponse,
+    StaticIpReachability, TrustedMacAllowlist, VaultBtDelta, WifiDeltaCred, DEFAULT_PAIR_TTL_SECS,
+    PAIR_PROTOCOL,
+};
 use atlantis_pi_services::kuroshio_mesh_bridge::{MeshNodeRole, TunnelConnectorFence, MESH_IFACE};
 use axum::{
     extract::State,
@@ -116,7 +126,17 @@ pub struct AppState {
     /// Last-known Olympus / mesh-hub reachability on `kuroshio0` (or LAN stand-in).
     pub mesh_hub_reachable: RwLock<bool>,
     pub cluster_key: [u8; 32],
+    /// OFF-169: AEAD key for Bluetooth vault deltas (derived from cluster token).
+    pub bt_vault_key: [u8; 32],
+    /// OFF-169: trusted Bluetooth MAC allowlist for vault sync peers.
+    pub bt_allowlist: RwLock<TrustedMacAllowlist>,
+    pub bt_allowlist_path: PathBuf,
+    /// Last Bluetooth vault sync report (PSK-free).
+    pub last_bt_sync: RwLock<Option<BtSyncReport>>,
+    /// Optional pending pair challenge for `kuroshio-pair-v1` enrollment.
+    pub pending_pair_challenge: RwLock<Option<PairChallenge>>,
     pub dtn_store_path: PathBuf,
+    pub data_dir: PathBuf,
 }
 
 impl AppState {
@@ -128,10 +148,37 @@ impl AppState {
         dtn_store_path: PathBuf,
         cluster_token_str: &str,
     ) -> Self {
+        let data_dir = dtn_store_path
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        Self::new_with_data_dir(
+            self_node_id,
+            self_hostname,
+            self_lan_ip,
+            self_bt_mac,
+            dtn_store_path,
+            data_dir,
+            cluster_token_str,
+        )
+    }
+
+    pub fn new_with_data_dir(
+        self_node_id: String,
+        self_hostname: String,
+        self_lan_ip: String,
+        self_bt_mac: String,
+        dtn_store_path: PathBuf,
+        data_dir: PathBuf,
+        cluster_token_str: &str,
+    ) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(b"kuroshio-cluster-pi-link-v1:");
         hasher.update(cluster_token_str.as_bytes());
         let cluster_key: [u8; 32] = hasher.finalize().into();
+        let bt_vault_key = derive_bt_vault_key(cluster_token_str);
+        let bt_allowlist_path = allowlist_path(data_dir.to_string_lossy().as_ref());
+        let bt_allowlist = TrustedMacAllowlist::load(&bt_allowlist_path).unwrap_or_default();
 
         Self {
             self_node_id,
@@ -152,7 +199,13 @@ impl AppState {
             tunnel_fence: RwLock::new(TunnelConnectorFence::default()),
             mesh_hub_reachable: RwLock::new(false),
             cluster_key,
+            bt_vault_key,
+            bt_allowlist: RwLock::new(bt_allowlist),
+            bt_allowlist_path,
+            last_bt_sync: RwLock::new(None),
+            pending_pair_challenge: RwLock::new(None),
             dtn_store_path,
+            data_dir,
         }
     }
 
@@ -818,8 +871,141 @@ pub fn spawn_maintenance_loop(state: Arc<AppState>) {
                     }
                 }
             }
+
+            // 4. OFF-169: Bluetooth vault fallback when peer IP is partitioned.
+            run_bluetooth_vault_fallback_tick(&state).await;
         }
     });
+}
+
+/// Build a local vault delta for BT exchange (Wi-Fi/mesh payloads supplied via env JSON
+/// or empty placeholder — home_node vault remains the secret source of truth).
+pub fn load_local_vault_bt_delta(state: &AppState) -> VaultBtDelta {
+    let mesh_ip =
+        std::env::var("KUROSHIO_MESH_IP").unwrap_or_else(|_| match state.self_node_id.as_str() {
+            "sebastian" => MeshNodeRole::ScreenPi.overlay_addr().to_string(),
+            "triton" => MeshNodeRole::RfPi.overlay_addr().to_string(),
+            _ => MeshNodeRole::SeedPi.overlay_addr().to_string(),
+        });
+    let wifi_profiles = load_wifi_delta_from_env();
+    let ssids: Vec<String> = wifi_profiles.iter().map(|w| w.ssid.clone()).collect();
+    let mesh_endpoints = vec![MeshEndpointDelta {
+        role: "self".into(),
+        overlay_ip: mesh_ip,
+        endpoint: Some(format!("{}:{}", state.self_lan_ip, HTTP_PORT)),
+    }];
+    let roles: Vec<String> = mesh_endpoints.iter().map(|m| m.role.clone()).collect();
+    let epoch = vault_epoch_hash(&ssids, &roles);
+    VaultBtDelta::new(
+        state.self_node_id.clone(),
+        epoch,
+        wifi_profiles,
+        mesh_endpoints,
+    )
+}
+
+fn load_wifi_delta_from_env() -> Vec<WifiDeltaCred> {
+    // Optional operator injection for Pi: KUROSHIO_BT_WIFI_DELTA_JSON='[{"ssid":"…","psk":"…"}]'
+    // Never logged. Empty in CI / default.
+    let Ok(raw) = std::env::var("KUROSHIO_BT_WIFI_DELTA_JSON") else {
+        return Vec::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub async fn run_bluetooth_vault_fallback_tick(state: &Arc<AppState>) {
+    // Advertise node ID + LAN/mesh IP + vault epoch (secret-free).
+    let delta = load_local_vault_bt_delta(state);
+    let mesh_ip = delta
+        .mesh_endpoints
+        .first()
+        .map(|m| m.overlay_ip.clone())
+        .unwrap_or_default();
+    let advert = match BtNodeAdvert::new(
+        &state.self_node_id,
+        &state.self_lan_ip,
+        &mesh_ip,
+        &delta.vault_epoch_hash,
+        &state.self_bt_mac,
+    ) {
+        Ok(a) => a,
+        Err(e) => {
+            warn!("bt advert build failed: {e}");
+            return;
+        }
+    };
+
+    // Prefer mock/bluetoothctl path in-process; live radio verify is out of scope for this PR.
+    let prefer_live = std::env::var("KUROSHIO_BT_LIVE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let mut bluez: Box<dyn atlantis_pi_services::bluetooth_vault_fallback::BlueZBackend + Send> =
+        if prefer_live {
+            Box::new(
+                atlantis_pi_services::bluetooth_vault_fallback::BluetoothctlFallback {
+                    execute: true,
+                    ..Default::default()
+                },
+            )
+        } else {
+            Box::new(MockBlueZ::default())
+        };
+    let _ = bluez.advertise(&advert);
+
+    let peers: Vec<ClusterPeer> = {
+        let guard = state.peers.read().await;
+        guard.values().cloned().collect()
+    };
+    let allowlist = state.bt_allowlist.read().await.clone();
+
+    for peer in peers {
+        // IP partition ≈ Wi-Fi/TCP score collapsed after probe.
+        let ip_reachable = peer.wifi_score > 0;
+        let reach = StaticIpReachability {
+            reachable: ip_reachable,
+        };
+        let wifi_lost = {
+            let t = state.tethering.read().await;
+            !t.is_home_node_reachable && !t.is_wan_available
+        };
+        let wifi_apply = DryRunWifiApply {
+            wifi_lost: wifi_lost
+                || std::env::var("KUROSHIO_BT_FORCE_WIFI_APPLY")
+                    .map(|v| v == "1")
+                    .unwrap_or(false),
+        };
+        let dry_run = std::env::var("KUROSHIO_BT_NMCLI_LIVE")
+            .map(|v| !(v == "1" || v.eq_ignore_ascii_case("true")))
+            .unwrap_or(true);
+
+        let report = sync_vault_over_bt_when_partitioned(
+            &allowlist,
+            bluez.as_mut(),
+            &reach,
+            &peer.bt_mac,
+            &peer.lan_ip,
+            TCP_DATA_PORT,
+            &state.bt_vault_key,
+            &delta,
+            &wifi_apply,
+            "wlan0",
+            dry_run,
+        );
+        if report.ip_partitioned || report.status == "REJECTED_UNTRUSTED_MAC" {
+            info!(
+                peer = %peer.node_id,
+                status = %report.status,
+                trusted = report.trusted,
+                frames_sent = report.frames_sent,
+                "OFF-169 bluetooth vault fallback tick"
+            );
+            *state.last_bt_sync.write().await = Some(report);
+        }
+    }
+
+    // Persist allowlist if pair enrollment updated it.
+    let allow = state.bt_allowlist.read().await;
+    let _ = allow.save(&state.bt_allowlist_path);
 }
 
 // -----------------------------------------------------------------------------
@@ -860,6 +1046,11 @@ async fn get_link_status(State(state): State<Arc<AppState>>) -> impl IntoRespons
         "tunnel_connector": fence,
         "dtn_outbox_count": outbox.len(),
         "dtn_inbox_count": inbox.len(),
+        "bt_vault_fallback": {
+            "protocol": PAIR_PROTOCOL,
+            "trusted_mac_count": state.bt_allowlist.read().await.entries.len(),
+            "last_sync": state.last_bt_sync.read().await.clone(),
+        },
     }))
 }
 
@@ -935,6 +1126,125 @@ async fn get_tether_status(State(state): State<Arc<AppState>>) -> impl IntoRespo
     Json(json!(*t))
 }
 
+async fn get_bt_vault_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let allow = state.bt_allowlist.read().await.clone();
+    let last = state.last_bt_sync.read().await.clone();
+    let pending = state.pending_pair_challenge.read().await.clone();
+    Json(json!({
+        "protocol": PAIR_PROTOCOL,
+        "self_bt_mac": state.self_bt_mac,
+        "allowlist_schema": allow.schema,
+        "trusted_mac_count": allow.entries.len(),
+        "trusted_macs": allow.entries.iter().map(|e| json!({
+            "mac": e.mac,
+            "node_id": e.node_id,
+            "enrolled_unix": e.enrolled_unix,
+            // verifying_key_hex is public material (not a PSK).
+            "verifying_key_hex": e.verifying_key_hex,
+        })).collect::<Vec<_>>(),
+        "pending_pair_challenge": pending,
+        "last_sync": last,
+    }))
+}
+
+#[derive(Deserialize)]
+struct PairIssueRequest {
+    #[serde(default = "default_pair_ttl")]
+    pub ttl_secs: u64,
+}
+
+fn default_pair_ttl() -> u64 {
+    DEFAULT_PAIR_TTL_SECS
+}
+
+async fn post_bt_pair_challenge(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PairIssueRequest>,
+) -> impl IntoResponse {
+    let challenge = issue_pair_challenge(&state.self_node_id, req.ttl_secs);
+    *state.pending_pair_challenge.write().await = Some(challenge.clone());
+    (StatusCode::OK, Json(json!(challenge)))
+}
+
+async fn post_bt_pair_enroll(
+    State(state): State<Arc<AppState>>,
+    Json(response): Json<PairResponse>,
+) -> impl IntoResponse {
+    let challenge = {
+        let guard = state.pending_pair_challenge.read().await;
+        guard.clone()
+    };
+    let Some(challenge) = challenge else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({"error": "no pending pair challenge; POST /api/link/bt/pair/challenge first"}),
+            ),
+        );
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut allow = state.bt_allowlist.write().await;
+    match verify_and_enroll_pair(&mut allow, &challenge, &response, now) {
+        Ok(entry) => {
+            let _ = allow.save(&state.bt_allowlist_path);
+            drop(allow);
+            *state.pending_pair_challenge.write().await = None;
+            info!(
+                mac = %entry.mac,
+                node_id = %entry.node_id,
+                "OFF-169 enrolled bluetooth trusted MAC via kuroshio-pair-v1"
+            );
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "status": "ENROLLED",
+                    "mac": entry.mac,
+                    "node_id": entry.node_id,
+                    "enrolled_unix": entry.enrolled_unix,
+                })),
+            )
+        }
+        Err(e) => (StatusCode::UNAUTHORIZED, Json(json!({"error": e}))),
+    }
+}
+
+/// Test/helper: sign a pending challenge with a provided seed label (loopback tooling).
+#[derive(Deserialize)]
+struct PairRespondRequest {
+    pub seed_label: String,
+    pub responder_node_id: String,
+    pub responder_mac: String,
+}
+
+async fn post_bt_pair_respond_local(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PairRespondRequest>,
+) -> impl IntoResponse {
+    let challenge = {
+        let guard = state.pending_pair_challenge.read().await;
+        guard.clone()
+    };
+    let Some(challenge) = challenge else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "no pending challenge"})),
+        );
+    };
+    let identity = atlantis_protocol::PearlEnclaveIdentity::from_label(&req.seed_label);
+    match respond_to_pair_challenge(
+        &challenge,
+        identity.signing_key(),
+        &req.responder_node_id,
+        &req.responder_mac,
+    ) {
+        Ok(response) => (StatusCode::OK, Json(json!(response))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))),
+    }
+}
+
 pub fn make_app(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health_check))
@@ -942,6 +1252,13 @@ pub fn make_app(state: Arc<AppState>) -> Router {
         .route("/api/link/send", post(send_directive_handler))
         .route("/api/link/inbox", get(get_inbox_handler))
         .route("/api/link/tether/status", get(get_tether_status))
+        .route("/api/link/bt/status", get(get_bt_vault_status))
+        .route("/api/link/bt/pair/challenge", post(post_bt_pair_challenge))
+        .route("/api/link/bt/pair/enroll", post(post_bt_pair_enroll))
+        .route(
+            "/api/link/bt/pair/respond-local",
+            post(post_bt_pair_respond_local),
+        )
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -1181,5 +1498,68 @@ mod tests {
         assert_eq!(body["status"], "FENCED");
         assert_eq!(body["tunnel_connector"], "fenced");
         assert_eq!(body["mesh_iface"], MESH_IFACE);
+    }
+
+    #[tokio::test]
+    async fn bt_pair_challenge_and_enroll_via_http() {
+        let dir = std::env::temp_dir().join(format!("pi_link_bt_{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let state = Arc::new(AppState::new_with_data_dir(
+            "sebastian".into(),
+            "localhost".into(),
+            "10.0.0.60".into(),
+            "D8:3A:DD:6A:CA:C5".into(),
+            dir.join("dtn.json"),
+            dir.clone(),
+            "test_secret_token",
+        ));
+        let challenge_resp = make_app(Arc::clone(&state))
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/link/bt/pair/challenge")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"{"ttl_secs":120}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(challenge_resp.status(), StatusCode::OK);
+
+        let respond = make_app(Arc::clone(&state))
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/link/bt/pair/respond-local")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        r#"{"seed_label":"bt-http-peer","responder_node_id":"triton","responder_mac":"AA:BB:CC:11:22:33"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(respond.status(), StatusCode::OK);
+        let respond_bytes = axum::body::to_bytes(respond.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let pair_body: serde_json::Value = serde_json::from_slice(&respond_bytes).unwrap();
+        assert_eq!(pair_body["protocol"], PAIR_PROTOCOL);
+
+        let enroll = make_app(Arc::clone(&state))
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/link/bt/pair/enroll")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(respond_bytes))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(enroll.status(), StatusCode::OK);
+        let allow = state.bt_allowlist.read().await;
+        assert!(allow.contains_mac("AA:BB:CC:11:22:33"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
