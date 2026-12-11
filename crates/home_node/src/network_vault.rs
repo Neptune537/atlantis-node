@@ -30,6 +30,19 @@ pub const WIFI_PROFILE_PREFIX: &str = "wifi_profile:";
 /// Provider string used for Wi-Fi PSK entries on `/api/vault/keys`.
 pub const WIFI_PROVIDER: &str = "wifi";
 
+/// Vault key-name prefix for Bluetooth sync trust (`bt_trusted_mac:<MAC>`).
+/// Shared schema with `atlantis_pi_services::bluetooth_vault_fallback` (OFF-169).
+pub const BT_TRUSTED_MAC_PREFIX: &str = "bt_trusted_mac:";
+
+/// Provider string for Bluetooth trusted-MAC vault entries.
+pub const BT_PROVIDER: &str = "bluetooth";
+
+/// Sidecar allowlist filename consumed by `kuroshio_pi_link` Bluetooth fallback.
+pub const BT_ALLOWLIST_FILE: &str = "bt_trusted_macs.json";
+
+/// Allowlist document schema id (must match pi_services OFF-169).
+pub const BT_ALLOWLIST_SCHEMA: &str = "kuroshio.bt_trusted_macs.v1";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultKeyEntry {
     pub provider: String,
@@ -71,6 +84,17 @@ impl fmt::Debug for WifiProfile {
             .field("updated_at", &self.updated_at)
             .finish()
     }
+}
+
+/// Bluetooth trusted-MAC vault entry (OFF-169). No Wi-Fi secrets.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrustedBtMac {
+    pub mac: String,
+    pub key_name: String,
+    pub node_id: String,
+    pub verifying_key_hex: String,
+    pub enrolled_unix: u64,
+    pub description: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -211,6 +235,71 @@ fn ssid_from_wifi_key_name(key_name: &str) -> Option<String> {
         .strip_prefix(WIFI_PROFILE_PREFIX)
         .map(|s| s.to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// Normalize `bt_trusted_mac:<MAC>` (or bare MAC) to canonical vault key name.
+pub fn normalize_bt_trusted_mac_key_name(raw_key_name: &str) -> Result<String, String> {
+    let trimmed = raw_key_name.trim();
+    if trimmed.is_empty() {
+        return Err("bluetooth trusted MAC key_name must be non-empty".to_string());
+    }
+    let mac_part = trimmed
+        .strip_prefix(BT_TRUSTED_MAC_PREFIX)
+        .unwrap_or(trimmed)
+        .trim();
+    let mac = normalize_bt_mac(mac_part)?;
+    Ok(format!("{}{}", BT_TRUSTED_MAC_PREFIX, mac))
+}
+
+fn mac_from_bt_key_name(key_name: &str) -> Option<String> {
+    key_name
+        .strip_prefix(BT_TRUSTED_MAC_PREFIX)
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn normalize_bt_mac(raw: &str) -> Result<String, String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if cleaned.len() != 12 {
+        return Err(format!("invalid bluetooth MAC (need 12 hex digits): {raw}"));
+    }
+    let mut parts = Vec::with_capacity(6);
+    for i in (0..12).step_by(2) {
+        parts.push(&cleaned[i..i + 2]);
+    }
+    Ok(parts.join(":"))
+}
+
+fn parse_bt_trust_value(raw: &str, fallback_unix: u64) -> (String, String, u64) {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            let node_id = v
+                .get("node_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let verifying_key_hex = v
+                .get("verifying_key_hex")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let enrolled_unix = v
+                .get("enrolled_unix")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(fallback_unix);
+            return (node_id, verifying_key_hex, enrolled_unix);
+        }
+    }
+    let mut parts = trimmed.splitn(2, '|');
+    let node_id = parts.next().unwrap_or("unknown").to_string();
+    let verifying_key_hex = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+    (node_id, verifying_key_hex, fallback_unix)
 }
 
 fn derive_master_key(node_id: &str) -> [u8; 32] {
@@ -485,6 +574,11 @@ impl NetworkKeyVault {
         let (key_name, provider_eff) = if provider_eff == WIFI_PROVIDER {
             let (normalized, _ssid) = normalize_wifi_profile_key_name(&req.key_name)?;
             (normalized, WIFI_PROVIDER.to_string())
+        } else if provider_eff == BT_PROVIDER
+            || req.key_name.trim().starts_with(BT_TRUSTED_MAC_PREFIX)
+        {
+            let normalized = normalize_bt_trusted_mac_key_name(&req.key_name)?;
+            (normalized, BT_PROVIDER.to_string())
         } else {
             let key_name = req.key_name.trim().to_string();
             if key_name.is_empty() {
@@ -508,6 +602,11 @@ impl NetworkKeyVault {
                     format!(
                         "Wi-Fi profile {}",
                         ssid_from_wifi_key_name(&key_name).unwrap_or_else(|| key_name.clone())
+                    )
+                } else if provider_eff == BT_PROVIDER {
+                    format!(
+                        "Bluetooth trusted MAC {}",
+                        mac_from_bt_key_name(&key_name).unwrap_or_else(|| key_name.clone())
                     )
                 } else {
                     format!("Cluster {} key", provider_eff)
@@ -535,7 +634,78 @@ impl NetworkKeyVault {
             cache.insert(key_name, (api_key, entry.clone()));
         }
         self.persist_encrypted()?;
+        if entry.provider == BT_PROVIDER {
+            // Refresh pi_link allowlist sidecar (secret-free).
+            let _ = self.write_bt_allowlist_sidecar();
+        }
         Ok(entry)
+    }
+
+    /// Secret-free Bluetooth trusted-MAC entries for OFF-169 pi_link allowlist sync.
+    pub fn list_trusted_bt_macs(&self) -> Vec<TrustedBtMac> {
+        let cache = self.cache.read().unwrap();
+        let mut out: Vec<TrustedBtMac> = cache
+            .iter()
+            .filter_map(|(name, (raw, entry))| {
+                if entry.provider != BT_PROVIDER && !name.starts_with(BT_TRUSTED_MAC_PREFIX) {
+                    return None;
+                }
+                let mac =
+                    mac_from_bt_key_name(name).or_else(|| mac_from_bt_key_name(&entry.key_name))?;
+                let (node_id, verifying_key_hex, enrolled_unix) =
+                    parse_bt_trust_value(raw, entry.updated_at);
+                Some(TrustedBtMac {
+                    mac,
+                    key_name: entry.key_name.clone(),
+                    node_id,
+                    verifying_key_hex,
+                    enrolled_unix,
+                    description: entry.description.clone(),
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| a.mac.cmp(&b.mac));
+        out
+    }
+
+    /// Write `bt_trusted_macs.json` (0600) for `kuroshio_pi_link` — never includes Wi-Fi PSKs.
+    pub fn write_bt_allowlist_sidecar(&self) -> Result<PathBuf, String> {
+        let path = Path::new(&self.data_dir).join(BT_ALLOWLIST_FILE);
+        let entries: Vec<serde_json::Value> = self
+            .list_trusted_bt_macs()
+            .into_iter()
+            .map(|e| {
+                serde_json::json!({
+                    "mac": e.mac,
+                    "node_id": e.node_id,
+                    "verifying_key_hex": e.verifying_key_hex,
+                    "enrolled_unix": e.enrolled_unix,
+                })
+            })
+            .collect();
+        let doc = serde_json::json!({
+            "schema": BT_ALLOWLIST_SCHEMA,
+            "entries": entries,
+        });
+        let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains("\"psk\"") {
+            return Err("bt allowlist sidecar must never contain wifi psk fields".into());
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(&path) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o600);
+                let _ = std::fs::set_permissions(&path, perms);
+            }
+        }
+        Ok(path)
     }
 
     /// Returns structured Wi-Fi profiles (including PSK) for local reconnect tooling.
@@ -839,6 +1009,42 @@ mod tests {
         assert!(normalize_wifi_profile_key_name("").is_err());
         assert!(normalize_wifi_profile_key_name("wifi_profile:").is_err());
         assert!(normalize_wifi_profile_key_name(&"x".repeat(33)).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_bt_trusted_mac_vault_and_allowlist_sidecar() {
+        let dir = temp_dir("bt_trusted");
+        let dir_str = dir.to_string_lossy().to_string();
+        let vault = NetworkKeyVault::new(&dir_str, "test-node-bt");
+        let vk = "ab".repeat(32);
+        let value =
+            format!(r#"{{"node_id":"triton","verifying_key_hex":"{vk}","enrolled_unix":42}}"#);
+
+        let entry = vault
+            .set_key(SetKeyRequest {
+                provider: BT_PROVIDER.to_string(),
+                key_name: "d8:3a:dd:6a:ca:c5".to_string(),
+                api_key: value,
+                description: None,
+            })
+            .expect("bt trust set should succeed");
+        assert_eq!(entry.provider, BT_PROVIDER);
+        assert_eq!(entry.key_name, "bt_trusted_mac:D8:3A:DD:6A:CA:C5");
+
+        let listed = vault.list_trusted_bt_macs();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].mac, "D8:3A:DD:6A:CA:C5");
+        assert_eq!(listed[0].node_id, "triton");
+        assert_eq!(listed[0].verifying_key_hex, vk);
+
+        let path = vault.write_bt_allowlist_sidecar().unwrap();
+        assert!(path.ends_with(BT_ALLOWLIST_FILE));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(BT_ALLOWLIST_SCHEMA));
+        assert!(text.contains("D8:3A:DD:6A:CA:C5"));
+        assert!(!text.contains("\"psk\""));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

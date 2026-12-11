@@ -10,7 +10,8 @@
 //!    reinvent mesh config generation).
 //!
 //! **Security:** raw PSKs never appear in `Debug`, logs, or the public report.
-//! Bluetooth fallback is out of scope (OFF-169).
+//! Bluetooth partition transport lives in `kuroshio_pi_link` (OFF-169) and feeds
+//! the same vault Wi-Fi / nmcli apply paths — this module is not reworked for BT.
 
 use crate::network_vault::WifiProfile;
 use serde::{Deserialize, Serialize};
