@@ -28,6 +28,7 @@ pub use studio_room_service::*;
 pub mod founding_guild;
 pub mod maps_gateway;
 pub mod network_vault;
+pub mod reconnect_home_network;
 pub mod sbir_audit_agent;
 pub mod vault_autosync;
 
