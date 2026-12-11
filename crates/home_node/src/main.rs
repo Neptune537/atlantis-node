@@ -1325,6 +1325,122 @@ async fn get_vault_wifi_profiles(
     Ok(Json(profiles))
 }
 
+/// OFF-168: `reconnect_home_network` for kuroshio-actuator / levi / gigpet.
+/// Loopback + vault token. Default `dry_run: true`. Never returns raw PSKs.
+async fn post_reconnect_home_network(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<home_node::reconnect_home_network::ReconnectRequest>,
+) -> Result<Json<home_node::reconnect_home_network::ReconnectReport>, (StatusCode, String)> {
+    if !home_node::network_vault::is_loopback_socket_addr(addr) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "reconnect-home is loopback-only".to_string(),
+        ));
+    }
+    let candidate = extract_vault_token(&headers).unwrap_or_default();
+    if !state.key_vault.verify_cluster_token(&candidate) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Invalid or missing X-Atlantis-Vault-Token".to_string(),
+        ));
+    }
+
+    let profiles = state.key_vault.list_wifi_profiles();
+    let creds = home_node::reconnect_home_network::creds_from_vault_profiles(&profiles);
+
+    let nmcli: Box<dyn home_node::reconnect_home_network::NmcliBackend> = if req.dry_run {
+        Box::new(home_node::reconnect_home_network::DryRunNmcli::default())
+    } else {
+        Box::new(home_node::reconnect_home_network::LiveNmcli)
+    };
+    let mesh = if req.dry_run {
+        home_node::reconnect_home_network::DefaultMeshBackend::default()
+    } else {
+        home_node::reconnect_home_network::DefaultMeshBackend::inspect_host()
+    };
+
+    let report =
+        home_node::reconnect_home_network::run_reconnect(&creds, &req, nmcli.as_ref(), &mesh);
+    Ok(Json(report))
+}
+
+/// Actuator-compatible local dispatch for `reconnect_home_network` only.
+/// Accepts the same `{directive, signatures?}` envelope shape as kuroshio-actuator
+/// but executes only this action (loopback + vault token). Quorum verification for
+/// live mutations remains the job of `:8900` kuroshio-actuator.
+async fn post_local_actuator_reconnect(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(payload): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !home_node::network_vault::is_loopback_socket_addr(addr) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "local actuator reconnect is loopback-only".to_string(),
+        ));
+    }
+    let candidate = extract_vault_token(&headers).unwrap_or_default();
+    if !state.key_vault.verify_cluster_token(&candidate) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Invalid or missing X-Atlantis-Vault-Token".to_string(),
+        ));
+    }
+
+    let (action, params) = match payload.get("directive") {
+        Some(serde_json::Value::String(s)) => (s.as_str(), serde_json::Value::Null),
+        Some(serde_json::Value::Object(obj)) => {
+            let action = obj.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let params = obj
+                .get("params")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            (action, params)
+        }
+        _ => {
+            return Ok(Json(serde_json::json!({
+                "status": "REJECTED",
+                "reason": "missing directive"
+            })));
+        }
+    };
+
+    if !home_node::reconnect_home_network::is_reconnect_action(action) {
+        return Ok(Json(serde_json::json!({
+            "status": "UNKNOWN_DIRECTIVE",
+            "directive": action,
+            "hint": "this local surface only accepts reconnect_home_network; use kuroshio-actuator :8900 for other directives"
+        })));
+    }
+
+    // ReconnectRequest defaults dry_run=true; live apply requires explicit false.
+    let req: home_node::reconnect_home_network::ReconnectRequest =
+        serde_json::from_value(params).unwrap_or_default();
+
+    let profiles = state.key_vault.list_wifi_profiles();
+    let creds = home_node::reconnect_home_network::creds_from_vault_profiles(&profiles);
+    let nmcli: Box<dyn home_node::reconnect_home_network::NmcliBackend> = if req.dry_run {
+        Box::new(home_node::reconnect_home_network::DryRunNmcli::default())
+    } else {
+        Box::new(home_node::reconnect_home_network::LiveNmcli)
+    };
+    let mesh = if req.dry_run {
+        home_node::reconnect_home_network::DefaultMeshBackend::default()
+    } else {
+        home_node::reconnect_home_network::DefaultMeshBackend::inspect_host()
+    };
+    let report =
+        home_node::reconnect_home_network::run_reconnect(&creds, &req, nmcli.as_ref(), &mesh);
+    Ok(Json(serde_json::json!({
+        "status": report.status,
+        "directive": home_node::reconnect_home_network::ACTION_NAME,
+        "report": report,
+    })))
+}
+
 async fn post_vault_sync_peer(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2219,6 +2335,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/vault/export", get(get_vault_export))
         .route("/api/vault/import", post(post_vault_import))
         .route("/api/vault/sync-peer", post(post_vault_sync_peer))
+        // OFF-168: reconnect home Wi-Fi + mesh (loopback + vault token; default dry-run)
+        .route(
+            "/api/network/reconnect-home",
+            post(post_reconnect_home_network),
+        )
+        .route(
+            "/api/actuator/reconnect-home-network",
+            post(post_local_actuator_reconnect),
+        )
         // Automated Gemini SBIR / NIST SP 800-171 / CMMC L2 Compliance Audit Agent
         .route("/api/audit/sbir", get(get_sbir_audit))
         .route("/api/audit/sbir/run", post(post_run_sbir_audit))
