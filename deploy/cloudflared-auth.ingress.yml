@@ -1,5 +1,9 @@
 # Insert before the existing tr7n7t7.com static-site rule.
 # Keep all radio, Sonar, SSH and catch-all rules intact.
+#
+# OFF-167 tunnel fence: when probing Pi-link / mesh origins, prefer
+# kuroshio_pi_link GET /health — it returns HTTP 503 {"status":"FENCED"} for
+# offline connectors so cloudflared fails closed instead of opaque upstream 502s.
 ingress:
   - hostname: tr7n7t7.com
     path: ^/api/auth/club/(presence|leave|messages)$

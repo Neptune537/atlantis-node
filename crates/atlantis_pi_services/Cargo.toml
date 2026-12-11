@@ -41,12 +41,19 @@ image = { version = "0.25", optional = true, default-features = false, features 
 reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls", "json"] }
 base64 = { version = "0.22", optional = true }
 
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
 [[bin]]
 name = "kuroshio_pi_link"
 path = "src/kuroshio_pi_link.rs"
+
+[[bin]]
+name = "kuroshio_mesh_bridge"
+path = "src/bin/kuroshio_mesh_bridge.rs"
 
 [[bin]]
 name = "siren_radio_broadcaster"
