@@ -29,6 +29,7 @@ pub mod founding_guild;
 pub mod maps_gateway;
 pub mod network_vault;
 pub mod sbir_audit_agent;
+pub mod vault_autosync;
 
 use ai_gate::LocalAiGate;
 use atlantis_protocol::{AtlantisAsset, JobCategory, KuroshioEventEnvelope, KuroshioEventPayload};
