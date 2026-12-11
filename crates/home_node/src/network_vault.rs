@@ -2,7 +2,13 @@
 //!
 //! Provides encrypted local storage (`cluster_vault.enc.json`, mode 0600) and
 //! cluster-token-authenticated LAN distribution of API keys (Gemini, OpenAI,
-//! Groq, OpenRouter, Cloudflare, etc.) to authorized cluster nodes and services.
+//! Groq, OpenRouter, Cloudflare, Wi-Fi PSKs, etc.) to authorized cluster nodes
+//! and services.
+//!
+//! Wi-Fi credentials use structured key names `wifi_profile:<ssid>` with
+//! provider `"wifi"`. Raw PSKs must never be logged; only masked listings are
+//! safe for general vault APIs. Local reconnect tooling pulls secrets via the
+//! loopback-only `/api/vault/wifi-profiles` route (token-gated).
 
 use chacha20poly1305::{
     aead::{Aead, KeyInit},
@@ -11,10 +17,18 @@ use chacha20poly1305::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::fmt;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use tracing::{info, warn};
 use uuid::Uuid;
+
+/// Canonical vault key-name prefix for Wi-Fi profiles (`wifi_profile:<ssid>`).
+pub const WIFI_PROFILE_PREFIX: &str = "wifi_profile:";
+
+/// Provider string used for Wi-Fi PSK entries on `/api/vault/keys`.
+pub const WIFI_PROVIDER: &str = "wifi";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultKeyEntry {
@@ -31,6 +45,32 @@ pub struct SetKeyRequest {
     pub key_name: String,
     pub api_key: String,
     pub description: Option<String>,
+}
+
+/// Structured Wi-Fi profile for local reconnect (loopback + vault token only).
+///
+/// `Debug` redacts the PSK so accidental `tracing` / format logging cannot leak it.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct WifiProfile {
+    pub ssid: String,
+    pub key_name: String,
+    pub psk: String,
+    pub masked_psk: String,
+    pub description: String,
+    pub updated_at: u64,
+}
+
+impl fmt::Debug for WifiProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WifiProfile")
+            .field("ssid", &self.ssid)
+            .field("key_name", &self.key_name)
+            .field("psk", &"<redacted>")
+            .field("masked_psk", &self.masked_psk)
+            .field("description", &self.description)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +170,47 @@ fn mask_secret(secret: &str) -> String {
         return "********".to_string();
     }
     format!("{}...{}", &s[0..4], &s[s.len() - 4..])
+}
+
+/// True when the peer socket is IPv4/IPv6 loopback (local-only vault routes).
+pub fn is_loopback_socket_addr(addr: SocketAddr) -> bool {
+    addr.ip().is_loopback()
+}
+
+/// Parses and validates an SSID from a vault key name or bare SSID string.
+///
+/// Accepts `wifi_profile:<ssid>` or a bare SSID. Rejects empty names, control
+/// characters, and SSIDs longer than 32 Unicode scalar values (802.11 limit).
+pub fn normalize_wifi_profile_key_name(raw_key_name: &str) -> Result<(String, String), String> {
+    let trimmed = raw_key_name.trim();
+    if trimmed.is_empty() {
+        return Err("wifi profile key_name/SSID must be non-empty".to_string());
+    }
+    let ssid = trimmed
+        .strip_prefix(WIFI_PROFILE_PREFIX)
+        .unwrap_or(trimmed)
+        .trim();
+    if ssid.is_empty() {
+        return Err("wifi profile SSID must be non-empty".to_string());
+    }
+    if ssid.chars().count() > 32 {
+        return Err("wifi profile SSID must be at most 32 characters".to_string());
+    }
+    if ssid
+        .chars()
+        .any(|c| c.is_control() || c == '\n' || c == '\r')
+    {
+        return Err("wifi profile SSID must not contain control characters".to_string());
+    }
+    let key_name = format!("{}{}", WIFI_PROFILE_PREFIX, ssid);
+    Ok((key_name, ssid.to_string()))
+}
+
+fn ssid_from_wifi_key_name(key_name: &str) -> Option<String> {
+    key_name
+        .strip_prefix(WIFI_PROFILE_PREFIX)
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn derive_master_key(node_id: &str) -> [u8; 32] {
@@ -388,17 +469,28 @@ impl NetworkKeyVault {
     }
 
     pub fn set_key(&self, req: SetKeyRequest) -> Result<VaultKeyEntry, String> {
-        let key_name = req.key_name.trim().to_string();
         let api_key = req.api_key.trim().to_string();
         let provider = req.provider.trim().to_ascii_lowercase();
 
-        if key_name.is_empty() || api_key.is_empty() {
+        if api_key.is_empty() {
             return Err("key_name and api_key must be non-empty".to_string());
         }
+
         let provider_eff = if provider.is_empty() {
             "custom".to_string()
         } else {
             provider
+        };
+
+        let (key_name, provider_eff) = if provider_eff == WIFI_PROVIDER {
+            let (normalized, _ssid) = normalize_wifi_profile_key_name(&req.key_name)?;
+            (normalized, WIFI_PROVIDER.to_string())
+        } else {
+            let key_name = req.key_name.trim().to_string();
+            if key_name.is_empty() {
+                return Err("key_name and api_key must be non-empty".to_string());
+            }
+            (key_name, provider_eff)
         };
 
         let now = std::time::SystemTime::now()
@@ -411,15 +503,32 @@ impl NetworkKeyVault {
             .description
             .map(|d| d.trim().to_string())
             .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| format!("Cluster {} key", provider_eff));
+            .unwrap_or_else(|| {
+                if provider_eff == WIFI_PROVIDER {
+                    format!(
+                        "Wi-Fi profile {}",
+                        ssid_from_wifi_key_name(&key_name).unwrap_or_else(|| key_name.clone())
+                    )
+                } else {
+                    format!("Cluster {} key", provider_eff)
+                }
+            });
 
         let entry = VaultKeyEntry {
             key_name: key_name.clone(),
-            provider: provider_eff,
+            provider: provider_eff.clone(),
             masked_value: masked,
             description: desc,
             updated_at: now,
         };
+
+        // Log metadata only — never the raw secret / PSK.
+        info!(
+            key_name = %entry.key_name,
+            provider = %entry.provider,
+            masked = %entry.masked_value,
+            "[NetworkKeyVault] Stored vault entry"
+        );
 
         {
             let mut cache = self.cache.write().unwrap();
@@ -427,6 +536,33 @@ impl NetworkKeyVault {
         }
         self.persist_encrypted()?;
         Ok(entry)
+    }
+
+    /// Returns structured Wi-Fi profiles (including PSK) for local reconnect tooling.
+    ///
+    /// Callers must enforce loopback + vault-token gates before exposing this list.
+    pub fn list_wifi_profiles(&self) -> Vec<WifiProfile> {
+        let cache = self.cache.read().unwrap();
+        let mut profiles: Vec<WifiProfile> = cache
+            .iter()
+            .filter_map(|(name, (raw, entry))| {
+                if entry.provider != WIFI_PROVIDER && !name.starts_with(WIFI_PROFILE_PREFIX) {
+                    return None;
+                }
+                let ssid = ssid_from_wifi_key_name(name)
+                    .or_else(|| ssid_from_wifi_key_name(&entry.key_name))?;
+                Some(WifiProfile {
+                    ssid,
+                    key_name: entry.key_name.clone(),
+                    psk: raw.clone(),
+                    masked_psk: entry.masked_value.clone(),
+                    description: entry.description.clone(),
+                    updated_at: entry.updated_at,
+                })
+            })
+            .collect();
+        profiles.sort_by(|a, b| a.ssid.cmp(&b.ssid));
+        profiles
     }
 
     pub fn delete_key(&self, key_name: &str) -> Result<bool, String> {
@@ -488,7 +624,9 @@ impl NetworkKeyVault {
                 if k.is_empty() || v.is_empty() {
                     continue;
                 }
-                let provider = if k.starts_with("GEMINI") {
+                let provider = if k.starts_with(WIFI_PROFILE_PREFIX) {
+                    WIFI_PROVIDER
+                } else if k.starts_with("GEMINI") {
                     "gemini"
                 } else if k.starts_with("OPENAI") {
                     "openai"
@@ -635,6 +773,72 @@ mod tests {
         assert!(!is_lan_or_loopback_url("http://172.32.0.10:8081"));
         assert!(!is_lan_or_loopback_url("https://evil.example.com"));
         assert!(!is_lan_or_loopback_url("ftp://10.0.0.58"));
+
+        assert!(is_loopback_socket_addr("127.0.0.1:8081".parse().unwrap()));
+        assert!(is_loopback_socket_addr("[::1]:8081".parse().unwrap()));
+        assert!(!is_loopback_socket_addr("10.0.0.58:8081".parse().unwrap()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wifi_profile_set_list_and_psk_never_logged() {
+        let dir = temp_dir("wifi_profiles");
+        let dir_str = dir.to_string_lossy().to_string();
+        let vault = NetworkKeyVault::new(&dir_str, "test-node-wifi");
+        let psk = "SuperSecretWifiPsk-NeverLog-9f3a";
+
+        let entry = vault
+            .set_key(SetKeyRequest {
+                provider: WIFI_PROVIDER.to_string(),
+                key_name: "ClubHomeMesh".to_string(),
+                api_key: psk.to_string(),
+                description: Some("WPA2 club AP".to_string()),
+            })
+            .expect("wifi profile set should succeed");
+
+        assert_eq!(entry.provider, WIFI_PROVIDER);
+        assert_eq!(entry.key_name, "wifi_profile:ClubHomeMesh");
+        assert_eq!(entry.masked_value, mask_secret(psk));
+        assert!(!entry.masked_value.contains(psk));
+
+        // Bare SSID and prefixed key_name both normalize.
+        let (prefixed, ssid) =
+            normalize_wifi_profile_key_name("wifi_profile:ClubHomeMesh").unwrap();
+        assert_eq!(prefixed, "wifi_profile:ClubHomeMesh");
+        assert_eq!(ssid, "ClubHomeMesh");
+
+        let masked_listing = vault.list_masked();
+        assert_eq!(masked_listing.len(), 1);
+        assert_eq!(masked_listing[0].provider, WIFI_PROVIDER);
+        assert!(!format!("{:?}", masked_listing[0]).contains(psk));
+        assert!(!serde_json::to_string(&masked_listing[0])
+            .unwrap()
+            .contains(psk));
+
+        let profiles = vault.list_wifi_profiles();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].ssid, "ClubHomeMesh");
+        assert_eq!(profiles[0].psk, psk);
+        assert_eq!(profiles[0].key_name, "wifi_profile:ClubHomeMesh");
+
+        let debug = format!("{:?}", profiles[0]);
+        assert!(
+            debug.contains("<redacted>"),
+            "WifiProfile Debug must redact PSK"
+        );
+        assert!(
+            !debug.contains(psk),
+            "WifiProfile Debug must never include raw PSK"
+        );
+
+        // Encrypted disk must not store the raw PSK in plaintext.
+        let on_disk = std::fs::read_to_string(dir.join("cluster_vault.enc.json")).unwrap();
+        assert!(!on_disk.contains(psk));
+
+        assert!(normalize_wifi_profile_key_name("").is_err());
+        assert!(normalize_wifi_profile_key_name("wifi_profile:").is_err());
+        assert!(normalize_wifi_profile_key_name(&"x".repeat(33)).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

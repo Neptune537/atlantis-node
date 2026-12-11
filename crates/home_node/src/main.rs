@@ -4,7 +4,7 @@ use axum::{
     body::Bytes,
     extract::{
         ws::{Message, WebSocket},
-        DefaultBodyLimit, Path, Query, State, WebSocketUpgrade,
+        ConnectInfo, DefaultBodyLimit, Path, Query, State, WebSocketUpgrade,
     },
     http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
@@ -14,6 +14,7 @@ use axum::{
 use futures_util::StreamExt;
 use home_node::ClubHomeNode;
 use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, RwLock};
@@ -1294,6 +1295,36 @@ async fn post_vault_import(
     ))
 }
 
+/// Read-only Wi-Fi profiles (includes PSK) for local reconnect tooling.
+/// Requires loopback peer + valid `X-Atlantis-Vault-Token`.
+async fn get_vault_wifi_profiles(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<home_node::network_vault::WifiProfile>>, (StatusCode, String)> {
+    if !home_node::network_vault::is_loopback_socket_addr(addr) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "wifi-profiles is loopback-only".to_string(),
+        ));
+    }
+    let candidate = extract_vault_token(&headers).unwrap_or_default();
+    if !state.key_vault.verify_cluster_token(&candidate) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Invalid or missing X-Atlantis-Vault-Token".to_string(),
+        ));
+    }
+    let profiles = state.key_vault.list_wifi_profiles();
+    // Metadata only — never log raw PSKs.
+    info!(
+        count = profiles.len(),
+        peer = %addr,
+        "[vault] wifi-profiles listed"
+    );
+    Ok(Json(profiles))
+}
+
 async fn post_vault_sync_peer(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2201,6 +2232,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Cluster Network Key Vault (ChaCha20-Poly1305 encrypted + token-gated export/sync)
         .route("/api/vault/keys", get(get_vault_keys).post(post_set_vault_key))
         .route("/api/vault/keys/:key_name", delete(delete_vault_key))
+        .route("/api/vault/wifi-profiles", get(get_vault_wifi_profiles))
         .route("/api/vault/export", get(get_vault_export))
         .route("/api/vault/import", post(post_vault_import))
         .route("/api/vault/sync-peer", post(post_vault_sync_peer))
@@ -2238,7 +2270,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut shutdown_rx_api = shutdown_tx.subscribe();
     let api_handle = tokio::spawn(async move {
-        let server = axum::serve(api_listener, api_router);
+        let server = axum::serve(
+            api_listener,
+            api_router.into_make_service_with_connect_info::<SocketAddr>(),
+        );
         if let Err(e) = server
             .with_graceful_shutdown(async move {
                 let _ = shutdown_rx_api.recv().await;
