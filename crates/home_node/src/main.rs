@@ -1345,52 +1345,23 @@ async fn post_vault_sync_peer(
     }
     let node_id = state.home_node.read().await.consensus.node_id.clone();
     let bundle = state.key_vault.export_cluster_bundle(&node_id);
-    let target = format!("{}/api/vault/import", req.peer_url.trim_end_matches('/'));
-    let payload_str = serde_json::to_string(&bundle)
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let mut cmd = tokio::process::Command::new("curl");
-    cmd.arg("-sS")
-        .arg("--max-time")
-        .arg("5")
-        .arg("-X")
-        .arg("POST")
-        .arg("-H")
-        .arg("Content-Type: application/json")
-        .arg("-H")
-        .arg(format!(
-            "X-Atlantis-Vault-Token: {}",
-            state.key_vault.cluster_token()
-        ))
-        .arg("--data-binary")
-        .arg("@-")
-        .arg(&target)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        use tokio::io::AsyncWriteExt;
-        let _ = stdin.write_all(payload_str.as_bytes()).await;
-    }
-    let out = child
-        .wait_with_output()
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            format!("Peer sync failed: {}", err),
-        ));
-    }
+    let keys_pushed = home_node::vault_autosync::http_push_vault_bundle(
+        &client,
+        &req.peer_url,
+        state.key_vault.cluster_token(),
+        &bundle,
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
     Ok(Json(serde_json::json!({
         "status": "ok",
         "peer_url": req.peer_url,
-        "keys_pushed": bundle.keys.len()
+        "keys_pushed": keys_pushed
     })))
 }
 
@@ -2158,6 +2129,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
+
+    // OFF-166: background encrypted vault delta push to LAN/mesh peers.
+    let listen_port: u16 = std::env::var("ATLANTIS_HTTP_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8081);
+    let local_base_url = format!("http://127.0.0.1:{listen_port}");
+    home_node::vault_autosync::spawn_vault_autosync_loop(
+        Arc::clone(&state.key_vault),
+        node_id.clone(),
+        local_base_url,
+    );
 
     // Create a broadcast channel for graceful shutdown
     let (shutdown_tx, _) = tokio::sync::broadcast::channel::<()>(1);
