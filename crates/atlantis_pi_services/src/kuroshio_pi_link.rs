@@ -8,6 +8,7 @@
 //! - Delay-Tolerant Network (DTN) store-and-forward outbox persisted to disk.
 //! - Pure-Rust cryptographic integrity using ChaCha20-Poly1305 and Ed25519 authentication.
 
+use atlantis_pi_services::kuroshio_mesh_bridge::{MeshNodeRole, TunnelConnectorFence, MESH_IFACE};
 use axum::{
     extract::State,
     http::StatusCode,
@@ -109,6 +110,11 @@ pub struct AppState {
     pub dtn_outbox: RwLock<VecDeque<DtnMessage>>,
     pub dtn_inbox: RwLock<VecDeque<DirectivePayload>>,
     pub tethering: RwLock<TetheringState>,
+    /// Public tunnel connector fence (OFF-167): fail closed with 503 FENCED
+    /// instead of letting cloudflared origins produce opaque 502s.
+    pub tunnel_fence: RwLock<TunnelConnectorFence>,
+    /// Last-known Olympus / mesh-hub reachability on `kuroshio0` (or LAN stand-in).
+    pub mesh_hub_reachable: RwLock<bool>,
     pub cluster_key: [u8; 32],
     pub dtn_store_path: PathBuf,
 }
@@ -143,6 +149,8 @@ impl AppState {
                 default_gateway: "".into(),
                 last_checked_unix: 0,
             }),
+            tunnel_fence: RwLock::new(TunnelConnectorFence::default()),
+            mesh_hub_reachable: RwLock::new(false),
             cluster_key,
             dtn_store_path,
         }
@@ -448,7 +456,19 @@ pub async fn probe_network_environment(state: &Arc<AppState>) {
     .map(|res| res.is_ok())
     .unwrap_or(false);
 
-    // 3. Determine if this node should act as an autonomous gateway
+    // 3. Probe Olympus mesh rendezvous on kuroshio0 (OFF-167). Override with
+    // KUROSHIO_MESH_HUB_PROBE=host:port. No live iface create — connect only.
+    let mesh_hub_target = std::env::var("KUROSHIO_MESH_HUB_PROBE")
+        .unwrap_or_else(|_| format!("{}:{}", MeshNodeRole::Olympus.overlay_addr(), HTTP_PORT));
+    let mesh_hub_reachable = tokio::time::timeout(
+        Duration::from_millis(400),
+        TcpStream::connect(mesh_hub_target.as_str()),
+    )
+    .await
+    .map(|res| res.is_ok())
+    .unwrap_or(false);
+
+    // 4. Determine if this node should act as an autonomous gateway
     // If this node has WAN internet, but the primary home node is unreachable (or this node IS the primary node),
     // this node acts as a gateway tether for peer nodes.
     let acting_as_gateway = is_wan_available && (!home_reachable || state.self_node_id == "ursula");
@@ -464,6 +484,20 @@ pub async fn probe_network_environment(state: &Arc<AppState>) {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+    }
+
+    {
+        *state.mesh_hub_reachable.write().await = mesh_hub_reachable;
+        let fence =
+            TunnelConnectorFence::evaluate(is_wan_available, home_reachable, mesh_hub_reachable);
+        if fence.status.is_fenced() {
+            warn!(
+                mesh_iface = MESH_IFACE,
+                mesh_hub_reachable,
+                "tunnel connector fenced (fail-closed health; avoids opaque 502s)"
+            );
+        }
+        *state.tunnel_fence.write().await = fence;
     }
 }
 
@@ -792,11 +826,18 @@ pub fn spawn_maintenance_loop(state: Arc<AppState>) {
 // REST API Handlers (:8901)
 // -----------------------------------------------------------------------------
 
-async fn health_check() -> impl IntoResponse {
-    (
-        StatusCode::OK,
-        Json(json!({"status": "HEALTHY", "service": "kuroshio_pi_link", "version": "1.0.0"})),
-    )
+async fn health_check(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let fence = state.tunnel_fence.read().await.clone();
+    let mut body = fence.health_body("kuroshio_pi_link");
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("version".into(), json!("1.0.0"));
+    }
+    let status = if fence.status.is_fenced() {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    };
+    (status, Json(body))
 }
 
 async fn get_link_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -804,6 +845,8 @@ async fn get_link_status(State(state): State<Arc<AppState>>) -> impl IntoRespons
     let tethering = state.tethering.read().await;
     let outbox = state.dtn_outbox.read().await;
     let inbox = state.dtn_inbox.read().await;
+    let fence = state.tunnel_fence.read().await.clone();
+    let mesh_hub_reachable = *state.mesh_hub_reachable.read().await;
 
     Json(json!({
         "self_node_id": state.self_node_id,
@@ -812,6 +855,9 @@ async fn get_link_status(State(state): State<Arc<AppState>>) -> impl IntoRespons
         "self_bt_mac": state.self_bt_mac,
         "peers": *peers,
         "tethering": *tethering,
+        "mesh_iface": MESH_IFACE,
+        "mesh_hub_reachable": mesh_hub_reachable,
+        "tunnel_connector": fence,
         "dtn_outbox_count": outbox.len(),
         "dtn_inbox_count": inbox.len(),
     }))
@@ -1049,6 +1095,7 @@ async fn register_known_peers(state: &Arc<AppState>, self_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tower::ServiceExt;
 
     #[test]
     fn test_mac_parsing_little_endian() {
@@ -1100,5 +1147,39 @@ mod tests {
 
         let decrypted = state.decrypt(&frame).expect("decryption failed");
         assert_eq!(plaintext, decrypted);
+    }
+
+    #[tokio::test]
+    async fn health_returns_503_when_tunnel_fenced() {
+        let state = Arc::new(AppState::new(
+            "test_node".into(),
+            "localhost".into(),
+            "127.0.0.1".into(),
+            "AA:BB:CC:DD:EE:FF".into(),
+            PathBuf::from("/tmp/test_dtn_fence.json"),
+            "test_secret_token",
+        ));
+        {
+            *state.tunnel_fence.write().await =
+                TunnelConnectorFence::fence("wan_down_mesh_hub_unreachable");
+        }
+        let app = make_app(state);
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/health")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["status"], "FENCED");
+        assert_eq!(body["tunnel_connector"], "fenced");
+        assert_eq!(body["mesh_iface"], MESH_IFACE);
     }
 }

@@ -61,6 +61,7 @@ curl -sSL https://raw.githubusercontent.com/Neptune537/atlantis-node/master/scri
 | **`home_node`** | [`crates/home_node`](crates/home_node) | Primary binary service, REST endpoints, Ratatui TUI, and hardware watchdog integration. |
 | **`tide_ledger`** | [`crates/tide_ledger`](crates/tide_ledger) | Sovereign double-entry bookkeeping engine and OpenRaft consensus cluster state machine. |
 | **`kuroshio_mesh`**| [`crates/kuroshio_mesh`](crates/kuroshio_mesh)| P2P mesh transport, HTLC time-locks, and Groth16 zero-knowledge location proofs. |
+| **`kuroshio_mesh_bridge`**| [`atlantis_pi_services`](crates/atlantis_pi_services/src/kuroshio_mesh_bridge.rs)| WireGuard/userspace-compatible `kuroshio0` overlay (`10.77.0.0/24`, Olympus hub); config gen + tunnel health fence (OFF-167). |
 | **`atlantis_protocol`** | [`crates/atlantis_protocol`](crates/atlantis_protocol) | Canonical protocol schemas, wire envelopes, and cryptographic DID bindings. |
 | **`olympus`** | [`crates/olympus`](crates/olympus) | Root authority keystone, Pearl Enclave salt derivation, and anchor verification. |
 | **`solana_programs`** | [`crates/solana_programs`](crates/solana_programs) | On-chain Anchor / Token-2022 smart contract programs for Solana settlement. |
