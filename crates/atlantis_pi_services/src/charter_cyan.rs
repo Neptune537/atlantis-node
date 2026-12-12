@@ -34,7 +34,8 @@ const DEFAULT_BIND: &str = "127.0.0.1:8787";
 const DEFAULT_STATE_PATH: &str = "/home/zero/projects/Kuroshio Gyre/data/charter_cyan_state.json";
 const MAX_TICKS_PER_PAIR: usize = 240;
 const MAX_TRADES_HISTORY: usize = 100;
-const MIN_ORDER_SOL: f64 = 0.25;
+/// Floor for executable paper size. Kept low so ~$3 notionals (~0.05 SOL) can clear.
+const MIN_ORDER_SOL: f64 = 0.01;
 const MAX_SPREAD_BPS: f64 = 35.0;
 const INITIAL_USDC: f64 = 10_000.0;
 const INITIAL_SOL: f64 = 25.0;
@@ -49,13 +50,17 @@ pub struct StrategyRiskConfig {
     pub buy_usdc_frac: f64,
     pub buy_max_sol: f64,
     pub sell_frac: f64,
+    /// Cap momentum sells (non-stop) so paper clips stay near target notional.
+    pub sell_max_sol: f64,
+    /// Soft USD notional target for buy + momentum-sell clips (0 disables).
+    pub target_notional_usd: f64,
     /// On stop-loss, flatten this fraction of SOL (1.0 = full exit; prevents drip-fee churn).
     pub sell_frac_on_stop: f64,
     pub buy_rsi_max: f64,
     pub buy_vwap_delta_max: f64,
     pub sell_rsi_min: f64,
     pub sell_vwap_delta_min: f64,
-    /// Reject entries when estimated one-way fee bps exceed this share of stop distance.
+    /// Reject when estimated one-way fee bps ≥ this share of stop distance (edge budget).
     pub max_fee_share_of_stop: f64,
 }
 
@@ -63,18 +68,23 @@ impl Default for StrategyRiskConfig {
     fn default() -> Self {
         Self {
             // Prior live bleed used 300s cooldown + 2.5% stop drip-sells + 10%/5 SOL buys.
+            // Triton paper posture (2026-12-08): ~$3 notional clips + tighter fee-edge gate.
             auto_trade_cooldown_secs: 900,
             stop_loss_pct: 5.0,
             take_profit_pct: 6.0,
             buy_usdc_frac: 0.03,
-            buy_max_sol: 1.0,
+            buy_max_sol: 0.05,
             sell_frac: 0.15,
+            sell_max_sol: 0.05,
+            target_notional_usd: 3.0,
             sell_frac_on_stop: 1.0,
             buy_rsi_max: 32.0,
             buy_vwap_delta_max: -2.0,
             sell_rsi_min: 70.0,
             sell_vwap_delta_min: 2.0,
-            max_fee_share_of_stop: 0.25,
+            // 0.08 → edge budget 40bps at 5% stop: asymptotic 25bps model fee clears,
+            // but fixed-fee inflation on sub-$3 clips is rejected (fee consumes edge).
+            max_fee_share_of_stop: 0.08,
         }
     }
 }
@@ -105,17 +115,30 @@ impl StrategyRiskConfig {
                 &["CYAN_BUY_USDC_FRAC", "KUROSHIO_TRADER_BUY_USDC_FRAC"],
                 d.buy_usdc_frac,
             )
-            .clamp(0.005, 0.25),
+            .clamp(0.0001, 0.25),
             buy_max_sol: parse_env_f64(
                 &["CYAN_BUY_MAX_SOL", "KUROSHIO_TRADER_BUY_MAX_SOL"],
                 d.buy_max_sol,
             )
-            .clamp(0.25, 25.0),
+            .clamp(0.01, 25.0),
             sell_frac: parse_env_f64(
                 &["CYAN_SELL_FRAC", "KUROSHIO_TRADER_SELL_FRAC"],
                 d.sell_frac,
             )
             .clamp(0.05, 1.0),
+            sell_max_sol: parse_env_f64(
+                &["CYAN_SELL_MAX_SOL", "KUROSHIO_TRADER_SELL_MAX_SOL"],
+                d.sell_max_sol,
+            )
+            .clamp(0.01, 25.0),
+            target_notional_usd: parse_env_f64(
+                &[
+                    "CYAN_TARGET_NOTIONAL_USD",
+                    "KUROSHIO_TRADER_TARGET_NOTIONAL_USD",
+                ],
+                d.target_notional_usd,
+            )
+            .clamp(0.0, 10_000.0),
             sell_frac_on_stop: parse_env_f64(
                 &[
                     "CYAN_SELL_FRAC_ON_STOP",
@@ -140,7 +163,15 @@ impl StrategyRiskConfig {
                 ],
                 d.max_fee_share_of_stop,
             )
-            .clamp(0.05, 1.0),
+            .clamp(0.02, 1.0),
+        }
+    }
+
+    fn notional_cap_sol(&self, price_usd: f64) -> Option<f64> {
+        if self.target_notional_usd > 0.0 && price_usd > 0.0 {
+            Some(self.target_notional_usd / price_usd)
+        } else {
+            None
         }
     }
 }
@@ -532,19 +563,33 @@ impl EngineState {
             ("Hold".to_string(), conv, reason)
         };
 
+        let notional_cap = risk.notional_cap_sol(quote.last);
         let recommended_size = match proposed_action.as_str() {
-            "Buy" => ((self.portfolio.usdc_balance * risk.buy_usdc_frac) / quote.last.max(1.0))
-                .min(risk.buy_max_sol)
-                .max(0.0),
+            "Buy" => {
+                let mut size =
+                    ((self.portfolio.usdc_balance * risk.buy_usdc_frac) / quote.last.max(1e-9))
+                        .min(risk.buy_max_sol)
+                        .max(0.0);
+                if let Some(cap) = notional_cap {
+                    size = size.min(cap);
+                }
+                size
+            }
             "Sell" => {
-                let frac = if stop_hit {
-                    risk.sell_frac_on_stop
+                if stop_hit {
+                    (self.portfolio.sol_balance * risk.sell_frac_on_stop)
+                        .min(self.portfolio.sol_balance)
+                        .max(0.0)
                 } else {
-                    risk.sell_frac
-                };
-                (self.portfolio.sol_balance * frac)
-                    .min(self.portfolio.sol_balance)
-                    .max(0.0)
+                    let mut size = (self.portfolio.sol_balance * risk.sell_frac)
+                        .min(self.portfolio.sol_balance)
+                        .min(risk.sell_max_sol)
+                        .max(0.0);
+                    if let Some(cap) = notional_cap {
+                        size = size.min(cap);
+                    }
+                    size
+                }
             }
             _ => 0.0,
         };
@@ -554,17 +599,19 @@ impl EngineState {
             0.0
         };
 
-        // Fee/edge gate: one-way fee must stay a bounded share of stop distance (bps).
-        // Blocks fee-dominated spam when stop is tight relative to the 25bps model fee.
+        // Fee/edge gate: reject when estimated fee ≥ expected edge budget
+        // (edge budget = stop distance × max_fee_share_of_stop). Uses >= so fee==edge is blocked.
         if proposed_action != "Hold" && recommended_size > 0.0 && risk.stop_loss_pct > 0.0 {
             let fee_bps = (estimated_fee_sol / recommended_size.max(1e-9)) * 10_000.0;
             let stop_bps = risk.stop_loss_pct * 100.0;
-            if fee_bps > stop_bps * risk.max_fee_share_of_stop {
+            let edge_bps = stop_bps * risk.max_fee_share_of_stop;
+            if fee_bps >= edge_bps {
                 proposed_action = "Hold".to_string();
                 conviction_score = conviction_score.min(5.9);
                 signal_reason = format!(
-                    "Hold: fee {:.1}bps exceeds {:.0}% of stop {:.1}bps (edge filter)",
+                    "Hold: fee {:.1}bps >= edge {:.1}bps ({:.0}% of stop {:.1}bps; fee consumes trade)",
                     fee_bps,
+                    edge_bps,
                     risk.max_fee_share_of_stop * 100.0,
                     stop_bps
                 );
@@ -751,13 +798,23 @@ impl EngineState {
                 / self.portfolio.avg_entry_price_usd)
                 * 100.0
                 <= -self.risk.stop_loss_pct;
+        let notional_cap = self.risk.notional_cap_sol(price_usd);
         let max_allowed_sol = if side_norm == "Buy" {
-            ((self.portfolio.usdc_balance * self.risk.buy_usdc_frac) / price_usd)
-                .min(self.risk.buy_max_sol)
+            let mut max_sol = ((self.portfolio.usdc_balance * self.risk.buy_usdc_frac) / price_usd)
+                .min(self.risk.buy_max_sol);
+            if let Some(cap) = notional_cap {
+                max_sol = max_sol.min(cap);
+            }
+            max_sol
         } else if stop_hit {
             self.portfolio.sol_balance * self.risk.sell_frac_on_stop
         } else {
-            self.portfolio.sol_balance * self.risk.sell_frac
+            let mut max_sol = (self.portfolio.sol_balance * self.risk.sell_frac)
+                .min(self.risk.sell_max_sol);
+            if let Some(cap) = notional_cap {
+                max_sol = max_sol.min(cap);
+            }
+            max_sol
         };
         let effective_size = req.size_sol.min(max_allowed_sol);
         let fee_sol = simulate_swap_fee_sol(req.size_sol.min(effective_size.max(req.size_sol)));
@@ -1611,7 +1668,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let guard = engine.read().await;
         info!(
-            "{} [service={}] (dry_run={}) risk={{cooldown_s={}, stop={:.1}%, tp={:.1}%, buy_frac={:.3}, buy_max_sol={:.2}, sell_frac={:.2}, sell_on_stop={:.2}, fee_share_of_stop={:.2}}} listening on http://{}",
+            "{} [service={}] (dry_run={}) risk={{cooldown_s={}, stop={:.1}%, tp={:.1}%, buy_frac={:.3}, buy_max_sol={:.4}, sell_max_sol={:.4}, target_notional_usd={:.2}, sell_frac={:.2}, sell_on_stop={:.2}, fee_share_of_stop={:.2}}} listening on http://{}",
             display_name,
             service_name,
             dry_run,
@@ -1620,6 +1677,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             guard.risk.take_profit_pct,
             guard.risk.buy_usdc_frac,
             guard.risk.buy_max_sol,
+            guard.risk.sell_max_sol,
+            guard.risk.target_notional_usd,
             guard.risk.sell_frac,
             guard.risk.sell_frac_on_stop,
             guard.risk.max_fee_share_of_stop,
@@ -1799,8 +1858,11 @@ mod tests {
         );
         // Allow the historical 2 SOL fixture size under the tighter default risk caps.
         engine.risk.buy_max_sol = 5.0;
+        engine.risk.sell_max_sol = 5.0;
+        engine.risk.target_notional_usd = 0.0;
         engine.risk.buy_usdc_frac = 0.10;
         engine.risk.sell_frac = 0.25;
+        engine.risk.max_fee_share_of_stop = 0.25;
         let initial_quote = MarketQuote {
             pair: "SOL/USDC".into(),
             source: "test".into(),
